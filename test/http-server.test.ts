@@ -7,6 +7,7 @@ import { SageClient } from '../src/sage/client.js';
 import { createServer } from '../src/server.js';
 import type { HttpConfig } from '../src/transports/http-helpers.js';
 import { type RunningHttpServer, startHttpServer } from '../src/transports/http-server.js';
+import { testClient } from './helpers.js';
 
 const TOKEN = 'test-token-0123456789abcdef0123456789';
 
@@ -49,9 +50,8 @@ const mcpHeaders = {
 };
 
 function fakeMcpServer() {
-  const client = new SageClient({
-    apiKey: 'test',
-    baseUrl: 'https://api.vendor.test',
+  const client = testClient({
+    apiKey: 'test-refresh-token-0001',
     fetchImpl: async () => {
       throw new Error('network access is not allowed in tests');
     },

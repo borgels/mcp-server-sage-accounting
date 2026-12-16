@@ -60,7 +60,7 @@ const BASE_PATTERNS: readonly RegExp[] = [
   headerPattern('x-api-key'),
   // Any scheme word (Bearer, Basic, Token, ...) followed by the credentials.
   /["']?authorization["']?\s*[:=]\s*["']?(?:[a-z][\w-]*\s+)?[^"',\s}]+/gi,
-  /(apiKey|SAGE_API_KEY|api_key|access_token)["']?\s*[:=]\s*["']?[^"',\s}]+/gi,
+  /(SAGE_CLIENT_SECRET|SAGE_REFRESH_TOKEN|client_secret|refresh_token|access_token)["']?\s*[:=]\s*["']?[^"',\s}]+/gi,
 ];
 
 /** What redaction and the sink check need of a redactor: a SecretRedactor, or its `forRecords` view. */
@@ -82,7 +82,22 @@ export interface Redactor {
  * of FRAGMENT_LENGTH characters of a secret; it is only for what never goes
  * back to the caller (audit records, log lines, construction errors).
  */
+/**
+ * The URL-encoded form of a value. encodeURIComponent throws on a lone
+ * surrogate (text that is not valid UTF-16); such a value is encoded as its
+ * well-formed copy instead, so registering a secret never throws.
+ */
+function uriForm(value: string): string {
+  try {
+    return encodeURIComponent(value);
+  } catch {
+    return encodeURIComponent(value.replace(/[\uD800-\uDFFF]/g, '\uFFFD'));
+  }
+}
+
 export class SecretRedactor implements Redactor {
+  /** Each value added, and whether its pieces are redacted in records (false for a derived value). */
+  private readonly values = new Map<string, boolean>();
   private readonly secrets = new Set<string>();
   /** The secrets, longest first, so that a secret that contains another is replaced whole. */
   private ordered: string[] = [];
@@ -115,7 +130,9 @@ export class SecretRedactor implements Redactor {
     if (!value || value.length < MIN_SECRET_LENGTH) {
       return this;
     }
-    for (const form of new Set([value, encodeURIComponent(value), JSON.stringify(value).slice(1, -1)])) {
+    // A value added both ways keeps its pieces.
+    this.values.set(value, pieces || this.values.get(value) === true);
+    for (const form of new Set([value, uriForm(value), JSON.stringify(value).slice(1, -1)])) {
       this.secrets.add(form);
       if (!pieces) continue;
       for (let i = 0; i + FRAGMENT_LENGTH <= form.length; i += 1) {
@@ -123,6 +140,22 @@ export class SecretRedactor implements Redactor {
       }
     }
     this.ordered = [...this.secrets].sort((a, b) => b.length - a.length);
+    return this;
+  }
+
+  /**
+   * Stop redacting a value that is no longer a secret of this instance (an
+   * access token that was replaced). The other secrets stay, each as it was
+   * added (a derived value as derived).
+   */
+  removeSecret(value: string): this {
+    if (!this.values.delete(value)) return this;
+    const remaining = [...this.values];
+    this.values.clear();
+    this.secrets.clear();
+    this.fragments.clear();
+    this.ordered = [];
+    for (const [secret, pieces] of remaining) this.add(secret, pieces);
     return this;
   }
 
@@ -211,13 +244,88 @@ function applyPatterns(value: string, patterns: readonly RegExp[]): string {
   );
 }
 
-/** Our own guidance per HTTP status. Replace or extend with the vendor's documented statuses. */
+/** Our own guidance per HTTP status, from Sage's documented response codes. */
 const STATUS_HINTS: Record<number, string> = {
-  401: 'The API key was rejected (invalid or expired). The server operator must renew SAGE_API_KEY.',
-  403: 'The API key has no access to this resource. Retrying will not help.',
-  404: 'The object was not found, or the API key has no access to it. Check the ids.',
-  429: 'The upstream API is throttling requests. Wait and retry later.',
+  401: 'Sage did not accept the access: it may have been withdrawn, the business may have no active subscription, or the user may no longer have access to the business. The person connects Sage again.',
+  403: 'The Sage user has no access to this in Sage itself (their own user access is read only or limited). Retrying will not help; the business owner or a system manager can change the user access in Sage.',
+  404: 'Not found in this business, or the user has no access to it. Check the ids.',
+  409: 'Sage refused the change because the record changed or is in use. Read it again and retry.',
+  422: 'Sage did not accept the values. Check the ids, dates, amounts and required fields, and that the contact is of the right type (customer or supplier).',
+  429: 'Sage is throttling requests. Wait and retry later.',
+  500: 'Sage had an internal error. A change may or may not have been made: read it back before repeating it.',
 };
+
+/**
+ * Sage's own error codes (`$dataCode`) that this server recognises: a fixed list we wrote down. Any other code is
+ * dropped unread; the message and source of Sage's error are never kept.
+ */
+export const SAGE_ERROR_CODES = [
+  'MultiUserAccessDenied',
+  'AccessTokenExpiredError',
+  'AuthorizationFailure',
+  'IdempotencyResourceMismatch',
+  'RecordInvalid',
+  'RecordNotFound',
+  'PathNotFound',
+  'MethodNotAllowed',
+] as const;
+export type SageErrorCode = (typeof SAGE_ERROR_CODES)[number];
+
+const CODE_HINTS: Record<SageErrorCode, string> = {
+  MultiUserAccessDenied:
+    "Sage's own user access does not allow this (MultiUserAccessDenied): the user's access in Sage is read only, restricted or has no access to this area. The business owner or a system manager can change it in Sage.",
+  AccessTokenExpiredError: 'The access had expired (AccessTokenExpiredError).',
+  AuthorizationFailure: 'Sage refused the access (AuthorizationFailure): often the business has no active subscription.',
+  IdempotencyResourceMismatch: 'The idempotency id was used before for another kind of record (IdempotencyResourceMismatch).',
+  RecordInvalid: 'Sage found the record invalid (RecordInvalid).',
+  RecordNotFound: 'Sage did not find the record (RecordNotFound).',
+  PathNotFound: 'Sage does not have that address (PathNotFound).',
+  MethodNotAllowed: 'Sage does not allow that kind of request there (MethodNotAllowed).',
+};
+
+/**
+ * The field names this server sends to Sage: a fixed list we wrote down. Sage's `$source` of an error is named in our
+ * text only when every part of it (dotted, numbers allowed between) is on this list.
+ */
+const SAGE_FIELD_NAMES: ReadonlySet<string> = new Set([
+  'contact_id', 'contact', 'date', 'due_date', 'expiry_date', 'reference', 'vendor_reference', 'notes', 'status_id', 'status',
+  'invoice_lines', 'quote_lines', 'estimate_lines', 'credit_note_lines', 'line_items', 'description', 'quantity', 'unit_price',
+  'ledger_account_id', 'ledger_account', 'tax_rate_id', 'tax_rate', 'net_amount', 'tax_amount', 'total_amount', 'discount_amount',
+  'product_id', 'service_id', 'name', 'contact_type_ids', 'credit_days', 'credit_limit', 'tax_number', 'currency_id',
+  'main_address', 'address_line_1', 'address_line_2', 'city', 'postal_code', 'region', 'country_id', 'main_contact_person',
+  'email', 'telephone', 'transaction_type_id', 'bank_account_id', 'allocated_artefacts', 'artefact_id', 'amount',
+  'payment_method_id', 'journal_lines', 'debit', 'credit', 'details', 'include_on_tax_return', 'file', 'file_name',
+  'mime_type', 'file_extension', 'file_size', 'attachment_context_id', 'attachment_context_type_id', 'item_code',
+  'sales_prices', 'price', 'price_includes_tax', 'product_sales_price_type_id', 'cost_price', 'active',
+  'sales_ledger_account_id', 'purchase_ledger_account_id', 'original_quote_estimate_id', 'original_invoice_id',
+  'idempotency_id', 'total_quantity',
+]);
+
+/**
+ * Sage messages we recognise, compared whole: each is replaced by our own sentence. Any other message is never read
+ * into a text.
+ */
+const KNOWN_MESSAGES: ReadonlyMap<string, string> = new Map([
+  ['Invoice Address is required.', 'The contact has no address, and Sage needs one on an invoice: add it with update_contact.'],
+  ['You cannot add tax, your business is not registered for tax', 'The business is not registered for VAT in Sage, so lines take no tax rate.'],
+]);
+
+/** Our sentence for a Sage message on the fixed list, else undefined. */
+export function knownSageMessage(value: unknown): string | undefined {
+  return typeof value === 'string' ? KNOWN_MESSAGES.get(value.trim()) : undefined;
+}
+
+/** Sage's `$source` when every part of it is one of our field names, else undefined. */
+export function sageErrorSource(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 120) return undefined;
+  const parts = value.split('.');
+  return parts.every(part => SAGE_FIELD_NAMES.has(part) || /^\d{1,4}$/.test(part)) ? value : undefined;
+}
+
+/** The code if it is on our fixed list, else undefined. */
+export function sageErrorCode(value: unknown): SageErrorCode | undefined {
+  return typeof value === 'string' && (SAGE_ERROR_CODES as readonly string[]).includes(value) ? (value as SageErrorCode) : undefined;
+}
 
 /**
  * An HTTP error from the upstream API. It keeps the status, the parsed
@@ -232,9 +340,16 @@ export class SageHttpError extends Error {
   /** The vendor's own id for the request, when a response header gives one as a UUID or hex id. */
   readonly requestId?: string;
 
-  constructor(input: { status: number; url: string; retryAfter?: string; requestId?: string }) {
-    super(httpErrorMessage(input.status, input.retryAfter));
+  /** Sage's own error code, when it is on our fixed list (SAGE_ERROR_CODES). */
+  readonly code?: SageErrorCode;
+  /** The field Sage named, when it is one of ours (sageErrorSource). */
+  readonly source?: string;
+
+  constructor(input: { status: number; url: string; retryAfter?: string; requestId?: string; code?: SageErrorCode; source?: string; known?: string }) {
+    super(httpErrorMessage(input.status, input.retryAfter, input.code, sageErrorSource(input.source), input.known));
     this.name = 'SageHttpError';
+    this.code = sageErrorCode(input.code);
+    this.source = sageErrorSource(input.source);
     this.status = input.status;
     this.url = describeUrl(input.url);
     const retryMs = parseRetryAfterMs(input.retryAfter);
@@ -313,11 +428,30 @@ export class UpstreamRedirectError extends Error {
 }
 
 /**
+ * The token endpoint refused the refresh token (HTTP 400 or 401: invalid_grant, invalid_client). Our own text only:
+ * the token service's answer is never read.
+ */
+export class SageTokenError extends Error {
+  readonly status: number;
+  /** The token service's own id for the request, when a response header gives one as a UUID or hex id. */
+  readonly requestId?: string;
+  constructor(status: number, requestId?: string) {
+    super(
+      `Sage refused the app's access (HTTP ${status}). The consent may have been withdrawn, or the refresh token has ` +
+        'expired (31 days unused) or was already used; the person connects Sage again.',
+    );
+    this.name = 'SageTokenError';
+    this.status = status;
+    this.requestId = vendorRequestId(requestId);
+  }
+}
+
+/**
  * The failure metadata of an error: an HTTP error from the upstream API, or a redirect it answered with that was
  * refused, gives its status and request id.
  */
 export function failureMetadata(error: unknown): FailureMetadata | undefined {
-  if (!(error instanceof SageHttpError) && !(error instanceof UpstreamRedirectError)) return undefined;
+  if (!(error instanceof SageHttpError) && !(error instanceof UpstreamRedirectError) && !(error instanceof SageTokenError)) return undefined;
   const status = error.status;
   if (!Number.isInteger(status) || status < 100 || status > 599) return undefined;
   const requestId = vendorRequestId(error.requestId);
@@ -325,10 +459,17 @@ export function failureMetadata(error: unknown): FailureMetadata | undefined {
 }
 
 /** The whole text of an HTTP error: status, our hint, and a parsed Retry-After in seconds. */
-export function httpErrorMessage(status: number, retryAfter?: string): string {
+export function httpErrorMessage(status: number, retryAfter?: string, code?: SageErrorCode, source?: string, knownMessage?: string): string {
   const retryMs = parseRetryAfterMs(retryAfter);
+  const known = sageErrorCode(code);
+  const field = sageErrorSource(source);
+  // Only a sentence of ours from KNOWN_MESSAGES: anything else is dropped.
+  const sentence = knownMessage !== undefined && [...KNOWN_MESSAGES.values()].includes(knownMessage) ? knownMessage : undefined;
   return [
     `Sage API request failed with HTTP ${status}`,
+    known ? CODE_HINTS[known] : undefined,
+    sentence,
+    field ? `Sage did not accept the value of ${field}.` : undefined,
     Object.hasOwn(STATUS_HINTS, status) ? STATUS_HINTS[status] : undefined,
     retryMs === undefined ? undefined : `retry-after=${Math.ceil(retryMs / 1000)}s`,
   ]

@@ -1,8 +1,8 @@
 {
   "name": "mcp-server-sage-accounting",
-  "version": "0.8.1",
+  "version": "0.1.0",
   "mcpName": "io.github.borgels/mcp-server-sage-accounting",
-  "description": "Unofficial MCP server for the Sage API.",
+  "description": "Unofficial MCP server for Sage Accounting (UK and Ireland): receivables, balances, trial balance, invoices, payments and journals, with writes turned on by choice.",
   "type": "module",
   "main": "./dist/transports/stdio.js",
   "exports": {
@@ -38,7 +38,12 @@
   "keywords": [
     "mcp",
     "model-context-protocol",
-    "sage"
+    "sage",
+    "sage-accounting",
+    "sage-business-cloud",
+    "accounting",
+    "bookkeeping",
+    "uk"
   ],
   "author": "",
   "license": "FSL-1.1-ALv2",

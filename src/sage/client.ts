@@ -1,16 +1,58 @@
 import { ConfigError, readEnvBoolean, readEnvInteger, readEnvString, type Env } from '../config-env.js';
-import { SageHttpError, describeUrl, parseRetryAfterMs, requestIdFrom, SecretRedactor, UpstreamRedirectError } from '../errors.js';
+import {
+  SageHttpError,
+  SageTokenError,
+  describeUrl,
+  parseRetryAfterMs,
+  requestIdFrom,
+  SecretRedactor,
+  UpstreamRedirectError,
+  sageErrorCode,
+  sageErrorSource,
+  knownSageMessage,
+  type SageErrorCode,
+} from '../errors.js';
 import { USER_AGENT } from '../version.js';
+import { isBusinessId } from './values.js';
 
+/**
+ * Access to Sage Accounting: OAuth 2.0 with the app's client id and secret and the refresh token one person's
+ * consent gave. Every person signs in with their own Sage login, so the changes made through a client carry that
+ * person's initials in Sage, and Sage's own user access (Full, Restricted, Read Only, Custom) applies on top of
+ * anything a host allows. The client renews the five-minute access token from the refresh token; Sage hands out a
+ * new refresh token at every renewal and the old one stops working, so the host saves the new one (`onRefreshToken`).
+ * A refresh token not used for 31 days expires.
+ */
 export interface SageClientOptions {
-  /** API key. When omitted, read from SAGE_API_KEY in `credentialEnv`. */
-  apiKey?: string;
-  /** API base URL. When omitted, read from SAGE_BASE_URL in `credentialEnv`. */
-  baseUrl?: string;
+  /** The app's client id. When omitted, read from SAGE_CLIENT_ID in `credentialEnv`. */
+  clientId?: string;
+  /** The app's client secret. A secret. When omitted, read from SAGE_CLIENT_SECRET. */
+  clientSecret?: string;
+  /** The refresh token the person's consent gave. A secret. When omitted, read from SAGE_REFRESH_TOKEN. */
+  refreshToken?: string;
   /**
-   * Where omitted credentials (apiKey, baseUrl) are read from. Defaults to
-   * process.env for the standalone server. The gateway passes `{}`, so an
-   * embedded instance only ever uses the credentials it was given.
+   * Called when the token endpoint answers with a new refresh token. Sage rotates it at every renewal and the old one
+   * stops working: save the new one before the next call. A failing callback does not fail the call.
+   */
+  onRefreshToken?: (refreshToken: string) => void | Promise<void>;
+  /**
+   * The business (X-Business) every request is made in: Sage's 32-character id from GET /businesses. When omitted,
+   * read from SAGE_BUSINESS_ID; without it the client picks the person's only business, or Sage's lead business when
+   * there are several, on the first call, and sends that id explicitly from then on.
+   */
+  businessId?: string;
+  /**
+   * The businesses `select_business` may switch to. Undefined: any business the person can open in Sage (the
+   * standalone server). The gateway passes the host's list, by default only `businessId`.
+   */
+  allowedBusinessIds?: readonly string[];
+  /** API base URL. Default https://api.accounting.sage.com/v3.1 (env SAGE_BASE_URL). */
+  baseUrl?: string;
+  /** Token endpoint. Default https://oauth.accounting.sage.com/token (env SAGE_TOKEN_URL). */
+  tokenUrl?: string;
+  /**
+   * Where omitted credentials are read from. Defaults to process.env for the standalone server. The gateway passes
+   * `{}`, so an embedded instance only ever uses the credentials it was given.
    */
   credentialEnv?: Env;
   fetchImpl?: typeof fetch;
@@ -20,43 +62,48 @@ export interface SageClientOptions {
   maxConcurrency?: number;
   /** Largest successful response body read, in bytes (default 10 MB, env SAGE_MAX_RESPONSE_BYTES). */
   maxResponseBytes?: number;
-  /** Total attempts for idempotent GETs on 429/502/503/504 and transient network errors (default 3). */
+  /** Total attempts on 429, and for reads (and changes that carry an idempotency id) on 502/503/504 and network errors (default 3). */
   maxAttempts?: number;
   /** Base delay of the exponential backoff between retries (default 500 ms). */
   retryBaseDelayMs?: number;
-  /**
-   * Total time one call may spend waiting between retries (default 10 s). A
-   * Retry-After that does not fit in the remaining budget is not waited for;
-   * the response is returned to the caller instead.
-   */
+  /** Total time one call may spend waiting between retries (default 10 s). */
   retryBudgetMs?: number;
-  /** Allow a base URL outside UPSTREAM_HOST_SUFFIXES (env SAGE_ALLOW_CUSTOM_BASE_URL=true). */
+  /** Allow a base or token URL outside Sage's own hosts (env SAGE_ALLOW_CUSTOM_BASE_URL=true). */
   allowCustomBaseUrl?: boolean;
   /** Injectable for tests. */
   sleep?: (ms: number) => Promise<void>;
+  /** Injectable for tests. */
+  now?: () => number;
 }
 
 export type QueryValue = string | number | boolean | null | undefined;
 
 type HttpMethod = 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE';
 
-/** Header that carries the API key. Change it to match the upstream API; error text redaction follows it. */
-export const API_KEY_HEADER = 'X-API-Key';
+/** Header that carries the access token. Error text redaction follows it. */
+export const API_KEY_HEADER = 'Authorization';
 
-/**
- * Hosts the API key may be sent to (exact host or any subdomain), e.g.
- * ['api.vendor.com']. Empty: any https host. Loopback http is always allowed
- * for local mocks.
- */
-export const UPSTREAM_HOST_SUFFIXES: readonly string[] = [];
+/** The header that names the business a request is made in. */
+export const BUSINESS_HEADER = 'X-Business';
+
+export const DEFAULT_BASE_URL = 'https://api.accounting.sage.com/v3.1';
+export const DEFAULT_TOKEN_URL = 'https://oauth.accounting.sage.com/token';
+
+/** Hosts the tokens may be sent to (exact host or any subdomain). Loopback http is always allowed for local mocks. */
+export const UPSTREAM_HOST_SUFFIXES: readonly string[] = ['accounting.sage.com'];
 
 export const DEFAULT_MAX_RESPONSE_BYTES = 10 * 1024 * 1024;
 const MAX_RESPONSE_BYTES_LIMIT = 100 * 1024 * 1024;
+/** Largest change body sent (an attachment is sent base64-encoded in the body). */
+export const MAX_WRITE_BODY_BYTES = 15 * 1024 * 1024;
 
-const RETRYABLE_STATUS = new Set([429, 502, 503, 504]);
+/** Renew the access token this long before Sage says it expires. */
+const TOKEN_EARLY_RENEWAL_MS = 30_000;
+
+// Sage answers a read with a passing 500 now and then; a read (or a change with an idempotency id) is sent again.
+const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);
 /** Largest delay accepted by Node timers. */
 const MAX_TIMER_MS = 2_147_483_647;
-/** Error codes (on `error.cause`) of connection-level failures worth retrying. */
 /** System error codes a network error may name: a fixed list, so no other text from a cause is ever shown. */
 const SHOWN_NETWORK_CODES: ReadonlySet<string> = new Set([
   'ECONNRESET',
@@ -95,6 +142,73 @@ const TRANSIENT_NETWORK_CODES = new Set([
   'UND_ERR_BODY_TIMEOUT',
 ]);
 
+/** Paths outside a business: the person's businesses and the person's own user. No X-Business is sent there. */
+const OUTSIDE_BUSINESS = /^\/(?:businesses(?:\/lead)?|user)$/;
+
+/**
+ * The changes this server sends: the method and the path, `{id}` a Sage id. Anything else is refused before any token
+ * is put in a header. Not on the list, and so never sent: the chart of accounts (ledger_accounts, coa_accounts),
+ * every setting (business_settings, financial_settings, invoice_settings, tax_profiles, tax_rates, hosted artefact
+ * payment settings and the rest), bank accounts, users, and any delete that is not of a draft (a DELETE goes without
+ * a query, so a `void_reason` can never be sent, and the handler checks the status right before).
+ */
+const ID = '[0-9a-f]{32}';
+export const ALLOWED_WRITES: ReadonlyArray<{ method: HttpMethod; path: RegExp }> = [
+  { method: 'POST', path: /^\/contacts$/ },
+  { method: 'PUT', path: new RegExp(`^/contacts/${ID}$`) },
+  { method: 'POST', path: /^\/sales_quotes$/ },
+  { method: 'PUT', path: new RegExp(`^/sales_quotes/${ID}$`) },
+  { method: 'DELETE', path: new RegExp(`^/sales_quotes/${ID}$`) },
+  { method: 'POST', path: /^\/sales_estimates$/ },
+  { method: 'PUT', path: new RegExp(`^/sales_estimates/${ID}$`) },
+  { method: 'DELETE', path: new RegExp(`^/sales_estimates/${ID}$`) },
+  { method: 'POST', path: /^\/sales_invoices$/ },
+  { method: 'PUT', path: new RegExp(`^/sales_invoices/${ID}$`) },
+  { method: 'POST', path: new RegExp(`^/sales_invoices/${ID}/release$`) },
+  { method: 'DELETE', path: new RegExp(`^/sales_invoices/${ID}$`) },
+  { method: 'POST', path: /^\/sales_credit_notes$/ },
+  { method: 'POST', path: new RegExp(`^/sales_credit_notes/${ID}/release$`) },
+  { method: 'DELETE', path: new RegExp(`^/sales_credit_notes/${ID}$`) },
+  { method: 'POST', path: /^\/purchase_invoices$/ },
+  { method: 'POST', path: /^\/purchase_credit_notes$/ },
+  { method: 'POST', path: /^\/contact_payments$/ },
+  { method: 'POST', path: /^\/journals$/ },
+  { method: 'POST', path: /^\/attachments$/ },
+  { method: 'POST', path: /^\/products$/ },
+  { method: 'PUT', path: new RegExp(`^/products/${ID}$`) },
+];
+
+/**
+ * Field names never sent in a change, at any depth: bank details (a contact's or the business's), so no tool can set
+ * or change where money is paid. `bank_account_id`, which names one of the business's own bank accounts in the books,
+ * is not bank details.
+ */
+export const FORBIDDEN_WRITE_KEY = /^(?:bank_account_details|iban|bic|swift|account_number|sort_code|account_name|bank_account_name)$/i;
+
+/** A change body that sets bank details: our own refusal, or undefined. */
+export function writeBodyRefusal(body: unknown, depth = 0): string | undefined {
+  if (depth > 32 || body === null || typeof body !== 'object') return undefined;
+  if (Array.isArray(body)) {
+    for (const entry of body) {
+      const refusal = writeBodyRefusal(entry, depth + 1);
+      if (refusal) return refusal;
+    }
+    return undefined;
+  }
+  for (const [key, value] of Object.entries(body)) {
+    if (FORBIDDEN_WRITE_KEY.test(key)) return 'Refused: bank details are never set or changed through this server. Nothing was sent.';
+    const refusal = writeBodyRefusal(value, depth + 1);
+    if (refusal) return refusal;
+  }
+  return undefined;
+}
+
+/** One business the person can open, from GET /businesses. */
+export interface SageBusinessRef {
+  readonly id: string;
+  readonly name: string | null;
+}
+
 /**
  * The client as handed to tool handlers. Read-only tools get a view whose
  * non-GET methods throw (see readOnlyClient), so the write gate does not
@@ -103,13 +217,21 @@ const TRANSIENT_NETWORK_CODES = new Set([
 export interface UpstreamClient {
   get<T>(path: string, query?: Record<string, QueryValue>): Promise<T>;
   post<T>(path: string, body?: unknown, query?: Record<string, QueryValue>): Promise<T>;
-  patch<T>(path: string, body?: unknown): Promise<T>;
+  put<T>(path: string, body?: unknown): Promise<T>;
+  delete(path: string): Promise<void>;
+  /** The business every request is made in (resolved on first use when none was configured). */
+  businessId(): Promise<string>;
+  /** The businesses the person can open (GET /businesses, no X-Business). */
+  listBusinesses(): Promise<SageBusinessRef[]>;
+  /** Make the calls that follow in another of the person's businesses; refused when it is not allowed. */
+  selectBusiness(businessId: string): Promise<SageBusinessRef>;
+  /** Whether select_business may switch to this business on this instance (before asking Sage). */
+  mayUseBusiness(businessId: string): boolean;
 }
 
 /**
- * A view of the client that only allows GET. A read-only tool that needs a
- * POST (e.g. a search endpoint that takes a body) should get an explicit,
- * named method here rather than the full client.
+ * A view of the client that only allows reads: GET, and choosing the business the reads are made in (which changes
+ * nothing in Sage).
  */
 export function readOnlyClient(client: UpstreamClient, toolName: string): UpstreamClient {
   const refuse = (method: string) => async () => {
@@ -118,27 +240,42 @@ export function readOnlyClient(client: UpstreamClient, toolName: string): Upstre
   return {
     get: (path, query) => client.get(path, query),
     post: refuse('POST'),
-    patch: refuse('PATCH'),
+    put: refuse('PUT'),
+    delete: refuse('DELETE'),
+    businessId: () => client.businessId(),
+    listBusinesses: () => client.listBusinesses(),
+    selectBusiness: id => client.selectBusiness(id),
+    mayUseBusiness: id => client.mayUseBusiness(id),
   };
 }
 
 /**
- * Client for the upstream API. Authenticates with a single API key header.
+ * Client for the Sage Accounting API v3.1.
  *
- * Redirects are never followed, so the key cannot be forwarded to another
- * origin. Idempotent GETs are retried with backoff on throttling, gateway
- * errors and transient network failures; other methods are never retried.
- * A missing API key or base URL only fails when a request is made, so the
- * tool list can be read without credentials.
+ * Every request in a business carries `X-Business`, also when Sage would fall back to the lead business without it.
+ * Redirects are never followed, so no token can be forwarded to another origin. A 429 is waited for and sent again
+ * (Sage did nothing with it); reads, and changes that carry an `idempotency_id`, are also sent again on 502, 503, 504
+ * and transient network failures within the retry budget. Any other change is sent exactly once. A 401 renews the
+ * access token once and sends the request again (Sage did nothing with it). Missing credentials only fail when a
+ * request is made, so the tool list can be read without credentials.
  *
- * Each client owns a SecretRedactor holding its own key and key header;
- * errors raised by the client, and the audit and tool results of calls
- * made through it, are redacted with it.
+ * Each client owns a SecretRedactor holding its client secret, its refresh tokens and the access token in use; errors
+ * raised by the client, and the audit and tool results of calls made through it, are redacted with it.
  */
 export class SageClient implements UpstreamClient {
   readonly redactor: SecretRedactor;
-  private readonly apiKey?: string;
-  readonly baseUrl?: string;
+  readonly baseUrl: string;
+  private readonly tokenUrl: string;
+  private readonly clientId?: string;
+  private readonly clientSecret?: string;
+  private refreshToken?: string;
+  private readonly onRefreshToken?: (refreshToken: string) => void | Promise<void>;
+  private business?: string;
+  private pendingBusiness?: Promise<string>;
+  private readonly allowedBusinesses?: ReadonlySet<string>;
+  private access?: { token: string; expiresAt: number };
+  private readonly retired: string[] = [];
+  private pendingToken?: Promise<string>;
   private readonly fetchImpl: typeof fetch;
   private readonly timeoutMs: number;
   private readonly maxResponseBytes: number;
@@ -147,19 +284,30 @@ export class SageClient implements UpstreamClient {
   private readonly retryBudgetMs: number;
   private readonly semaphore: Semaphore;
   private readonly sleep: (ms: number) => Promise<void>;
+  private readonly now: () => number;
 
   constructor(options: SageClientOptions = {}) {
     const credentialEnv = options.credentialEnv ?? process.env;
-    this.apiKey = options.apiKey ?? readEnvString('SAGE_API_KEY', credentialEnv);
-    this.redactor = new SecretRedactor().addHeader(API_KEY_HEADER).addSecret(this.apiKey);
-    const baseUrl = options.baseUrl ?? readEnvString('SAGE_BASE_URL', credentialEnv);
-    if (baseUrl !== undefined) {
-      this.baseUrl = trimTrailingSlash(baseUrl);
-      assertSafeBaseUrl(
-        this.baseUrl,
-        options.allowCustomBaseUrl ?? readEnvBoolean('SAGE_ALLOW_CUSTOM_BASE_URL', false),
-      );
+    this.clientId = options.clientId ?? readEnvString('SAGE_CLIENT_ID', credentialEnv);
+    this.clientSecret = options.clientSecret ?? readEnvString('SAGE_CLIENT_SECRET', credentialEnv);
+    this.refreshToken = options.refreshToken ?? readEnvString('SAGE_REFRESH_TOKEN', credentialEnv);
+    this.onRefreshToken = options.onRefreshToken;
+    this.redactor = new SecretRedactor().addHeader(API_KEY_HEADER).addSecret(this.clientSecret).addSecret(this.refreshToken);
+    const business = options.businessId ?? readEnvString('SAGE_BUSINESS_ID', credentialEnv);
+    if (business !== undefined) {
+      if (!isBusinessId(business.trim())) throw new ConfigError('SAGE_BUSINESS_ID must be a Sage business id (32 hexadecimal characters).');
+      this.business = business.trim().toLowerCase();
     }
+    if (options.allowedBusinessIds !== undefined) {
+      const ids = options.allowedBusinessIds.map(id => (typeof id === 'string' ? id.trim().toLowerCase() : ''));
+      if (ids.some(id => !isBusinessId(id))) throw new ConfigError('allowedBusinessIds must hold Sage business ids (32 hexadecimal characters).');
+      this.allowedBusinesses = new Set([...ids, ...(this.business ? [this.business] : [])]);
+    }
+    const allowCustom = options.allowCustomBaseUrl ?? readEnvBoolean('SAGE_ALLOW_CUSTOM_BASE_URL', false);
+    this.baseUrl = trimTrailingSlash(options.baseUrl ?? readEnvString('SAGE_BASE_URL', credentialEnv) ?? DEFAULT_BASE_URL);
+    assertSafeUrl(this.baseUrl, 'SAGE_BASE_URL', allowCustom);
+    this.tokenUrl = options.tokenUrl ?? readEnvString('SAGE_TOKEN_URL', credentialEnv) ?? DEFAULT_TOKEN_URL;
+    assertSafeUrl(this.tokenUrl, 'SAGE_TOKEN_URL', allowCustom);
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.timeoutMs = intOption('timeoutMs', options.timeoutMs, 'SAGE_TIMEOUT_MS', 30_000, 1, MAX_TIMER_MS);
     this.maxResponseBytes = intOption(
@@ -170,104 +318,289 @@ export class SageClient implements UpstreamClient {
       1,
       MAX_RESPONSE_BYTES_LIMIT,
     );
-    this.semaphore = new Semaphore(
-      intOption('maxConcurrency', options.maxConcurrency, 'SAGE_MAX_CONCURRENCY', 4, 1, 64),
-    );
+    this.semaphore = new Semaphore(intOption('maxConcurrency', options.maxConcurrency, 'SAGE_MAX_CONCURRENCY', 4, 1, 64));
     this.maxAttempts = intOption('maxAttempts', options.maxAttempts, undefined, 3, 1, 10);
     this.retryBaseDelayMs = intOption('retryBaseDelayMs', options.retryBaseDelayMs, undefined, 500, 0, 60_000);
     this.retryBudgetMs = intOption('retryBudgetMs', options.retryBudgetMs, undefined, 10_000, 0, 600_000);
     this.sleep = options.sleep ?? (ms => new Promise(resolve => setTimeout(resolve, ms)));
+    this.now = options.now ?? Date.now;
   }
 
   async get<T>(path: string, query?: Record<string, QueryValue>): Promise<T> {
-    return this.request<T>('GET', this.buildUrl(path, query));
+    return this.request<T>('GET', path, query);
   }
 
   async post<T>(path: string, body?: unknown, query?: Record<string, QueryValue>): Promise<T> {
-    return this.request<T>('POST', this.buildUrl(path, query), body);
+    return this.request<T>('POST', path, query, body ?? {});
   }
 
-  async patch<T>(path: string, body?: unknown): Promise<T> {
-    return this.request<T>('PATCH', this.buildUrl(path), body);
+  async put<T>(path: string, body?: unknown): Promise<T> {
+    return this.request<T>('PUT', path, undefined, body ?? {});
+  }
+
+  async delete(path: string): Promise<void> {
+    await this.request<unknown>('DELETE', path);
+  }
+
+  mayUseBusiness(businessId: string): boolean {
+    const id = businessId.trim().toLowerCase();
+    return isBusinessId(id) && (this.allowedBusinesses === undefined || this.allowedBusinesses.has(id));
+  }
+
+  /** The business requests are made in: the configured one, or the person's only (or lead) business, found once. */
+  async businessId(): Promise<string> {
+    if (this.business) return this.business;
+    this.pendingBusiness ??= this.findDefaultBusiness().finally(() => {
+      this.pendingBusiness = undefined;
+    });
+    return this.pendingBusiness;
+  }
+
+  async listBusinesses(): Promise<SageBusinessRef[]> {
+    const refs: SageBusinessRef[] = [];
+    for (let page = 1; page <= 20; page += 1) {
+      const answer = await this.request<{ $items?: unknown; $next?: unknown }>('GET', '/businesses', { page, items_per_page: 200 });
+      for (const item of Array.isArray(answer?.$items) ? answer.$items : []) {
+        const record = item as Record<string, unknown>;
+        if (isBusinessId(record?.id)) {
+          refs.push({ id: record.id.toLowerCase(), name: typeof record.displayed_as === 'string' ? record.displayed_as : null });
+        }
+      }
+      if (!answer?.$next) break;
+    }
+    return refs;
+  }
+
+  async selectBusiness(businessId: string): Promise<SageBusinessRef> {
+    const id = businessId.trim().toLowerCase();
+    if (!this.mayUseBusiness(id)) {
+      throw new Error('Refused: this connection may not work in that business. Nothing was changed.');
+    }
+    const found = (await this.listBusinesses()).find(business => business.id === id);
+    if (!found) throw new Error('The signed-in Sage user has no access to that business. Nothing was changed.');
+    this.business = id;
+    return found;
+  }
+
+  private async findDefaultBusiness(): Promise<string> {
+    const businesses = (await this.listBusinesses()).filter(business => this.mayUseBusiness(business.id));
+    let chosen: string | undefined;
+    if (businesses.length === 1) {
+      chosen = (businesses[0] as SageBusinessRef).id;
+    } else if (businesses.length > 1) {
+      const lead = await this.request<{ id?: unknown }>('GET', '/businesses/lead');
+      const id = isBusinessId(lead?.id) ? lead.id.toLowerCase() : undefined;
+      chosen = id && businesses.some(business => business.id === id) ? id : undefined;
+    }
+    if (!chosen) {
+      throw new Error('No Sage business could be chosen for this connection. Set SAGE_BUSINESS_ID, or use select_business.');
+    }
+    this.business ??= chosen;
+    return this.business;
   }
 
   buildUrl(path: string, query?: Record<string, QueryValue>): string {
-    if (!this.baseUrl) {
-      throw new Error('Missing SAGE_BASE_URL. Set it in the MCP server environment.');
-    }
-    const normalizedPath = path.startsWith('/') ? path : `/${path}`;
-    const url = new URL(`${this.baseUrl}${normalizedPath}`);
-
+    const url = new URL(`${this.baseUrl}${path}`);
     for (const [key, value] of Object.entries(query ?? {})) {
-      if (value === undefined || value === null || value === '') {
-        continue;
-      }
+      if (value === undefined || value === null || value === '') continue;
+      if (!/^[a-z_]{1,40}$/.test(key)) throw new Error('Refused: that is not a query name of the Sage Accounting API.');
       url.searchParams.set(key, String(value));
     }
-
     return url.toString();
   }
 
-  private headers(): Record<string, string> {
-    if (!this.apiKey) {
-      throw new Error('Missing SAGE_API_KEY. Set it in the MCP server environment.');
-    }
+  /** The access token in use, renewed when it is about to expire. One renewal at a time per client. */
+  private async accessToken(): Promise<string> {
+    if (this.access && this.access.expiresAt - TOKEN_EARLY_RENEWAL_MS > this.now()) return this.access.token;
+    this.pendingToken ??= this.renewAccessToken().finally(() => {
+      this.pendingToken = undefined;
+    });
+    return this.pendingToken;
+  }
+
+  /** Forget the access token (after a 401), so the next request renews it. */
+  private dropAccessToken(token: string): void {
+    if (this.access?.token === token) this.access = undefined;
+  }
+
+  /** The token request: a refresh-token grant, form-encoded, with the app's client id and secret in the body. */
+  private tokenRequest(): RequestInit {
+    if (!this.clientId) throw new Error('Missing SAGE_CLIENT_ID. Set it in the MCP server environment.');
+    if (!this.clientSecret) throw new Error('Missing SAGE_CLIENT_SECRET. Set it in the MCP server environment.');
+    if (!this.refreshToken) throw new Error('Missing SAGE_REFRESH_TOKEN. Set it in the MCP server environment.');
     return {
-      Accept: 'application/json',
-      'User-Agent': USER_AGENT,
-      [API_KEY_HEADER]: this.apiKey,
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'User-Agent': USER_AGENT,
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: this.refreshToken,
+        client_id: this.clientId,
+        client_secret: this.clientSecret,
+      }).toString(),
     };
   }
 
-  private async request<T>(method: HttpMethod, url: string, body?: unknown): Promise<T> {
-    const headers = this.headers();
-    const init: RequestInit = { method, headers };
-    if (body !== undefined) {
-      headers['Content-Type'] = 'application/json';
-      init.body = JSON.stringify(body);
-    }
-
-    return this.execute(method, url, init, async response => {
+  /**
+   * POST to the token endpoint. The answer must hold an access_token; expires_in (seconds) sets its lifetime (300
+   * seconds when absent). A new refresh_token replaces the one in use and is handed to onRefreshToken.
+   */
+  private async renewAccessToken(): Promise<string> {
+    const init = this.tokenRequest();
+    const answer = await this.execute('POST', this.tokenUrl, init, 'token', async response => {
       if (isRedirect(response.status)) {
         await discardBody(response);
-        throw new UpstreamRedirectError(this.redactor.redact(redirectRefusedMessage(response, method, url)), {
+        throw new UpstreamRedirectError(redirectRefusedMessage(response, 'POST'), {
           status: response.status,
           requestId: requestIdFrom(response.headers),
         });
       }
-
       if (!response.ok) {
-        // The body is the vendor's text: it is never read into an error, a result or an audit record.
+        // The body is the token service's text: never read into an error.
         await discardBody(response);
+        if (response.status === 400 || response.status === 401) {
+          throw new SageTokenError(response.status, requestIdFrom(response.headers));
+        }
         throw new SageHttpError({
           status: response.status,
-          url: describeUrl(url),
+          url: describeUrl(this.tokenUrl),
           retryAfter: response.headers.get('retry-after') ?? undefined,
           requestId: requestIdFrom(response.headers),
         });
       }
-
-      return (await readResponseBody(response, this.maxResponseBytes)) as T;
+      return readResponseBody(response, this.maxResponseBytes);
     });
+    const value = answer && typeof answer === 'object' && !Array.isArray(answer) ? (answer as Record<string, unknown>) : {};
+    const token = value.access_token;
+    if (typeof token !== 'string' || !/^[\x21-\x7e]{16,16384}$/.test(token)) {
+      throw new Error('Sage answered the token request without an access token. Nothing in the answer was used.');
+    }
+    if (value.token_type !== undefined && (typeof value.token_type !== 'string' || value.token_type.toLowerCase() !== 'bearer')) {
+      throw new Error('Sage answered the token request with another token type than Bearer. Nothing in the answer was used.');
+    }
+    const given = typeof value.expires_in === 'string' && /^\d{1,6}$/.test(value.expires_in) ? Number(value.expires_in) : value.expires_in;
+    const expiresIn = typeof given === 'number' && Number.isInteger(given) && given > 0 && given <= 86_400 ? given : 300;
+    // Earlier access tokens stay redacted for two renewals: one dropped after a 401 may still be valid, and errors
+    // in flight may hold it. Older ones have expired and are let go.
+    const previous = this.access?.token;
+    this.redactor.addSecret(token);
+    if (previous && previous !== token) {
+      this.retired.push(previous);
+      while (this.retired.length > 2) this.redactor.removeSecret(this.retired.shift() as string);
+    }
+    this.access = { token, expiresAt: this.now() + expiresIn * 1000 };
+    const rotated = value.refresh_token;
+    if (typeof rotated === 'string' && /^[\x21-\x7e]{16,8192}$/.test(rotated) && rotated !== this.refreshToken) {
+      // Sage rotates refresh tokens: the new one is used from now on, and both stay redacted.
+      this.redactor.addSecret(rotated);
+      this.refreshToken = rotated;
+      try {
+        const stored: unknown = this.onRefreshToken?.(rotated);
+        // A host that stores the token asynchronously: a rejected promise must not become an unhandled rejection.
+        if (stored && typeof (stored as Promise<void>).then === 'function') {
+          await (stored as Promise<void>).then(undefined, () => undefined);
+        }
+      } catch {
+        // A host's callback failing does not fail the call; the token is in use in memory.
+      }
+    }
+    return token;
+  }
+
+  private async request<T>(method: HttpMethod, path: string, query?: Record<string, QueryValue>, json?: unknown): Promise<T> {
+    // Only paths of ours: a leading slash, no dot segment, no query or fragment of its own.
+    if (!/^\/[a-z0-9_/]+$/i.test(path) || path.split('/').some(segment => segment === '.' || segment === '..')) {
+      throw new Error('Refused: that is not a path of the Sage Accounting API.');
+    }
+    if (method !== 'GET') {
+      if (!ALLOWED_WRITES.some(entry => entry.method === method && entry.path.test(path))) {
+        throw new Error(`Refused: ${method} to that Sage Accounting path is not among the changes this server sends.`);
+      }
+      if (method === 'DELETE' && query && Object.values(query).some(value => value !== undefined && value !== null && value !== '')) {
+        throw new Error('Refused: a delete is sent without parameters (a void reason is never sent). Nothing was sent.');
+      }
+      const refusal = json === undefined ? undefined : writeBodyRefusal(json);
+      if (refusal) throw new Error(refusal);
+    }
+    const url = this.buildUrl(path, query);
+    let body: string | undefined;
+    if (json !== undefined) {
+      body = JSON.stringify(json);
+      if (Buffer.byteLength(body, 'utf8') > MAX_WRITE_BODY_BYTES) {
+        throw new Error(`Refused: a change sent to Sage may be at most ${MAX_WRITE_BODY_BYTES} bytes. Nothing was sent.`);
+      }
+    }
+    const business = OUTSIDE_BUSINESS.test(path) ? undefined : await this.businessId();
+    // A change carrying an idempotency id may be sent again: Sage answers a repeat with the first result.
+    const idempotent = method === 'GET' || (body !== undefined && /"idempotency_id":"[0-9a-f]{32}"/.test(body));
+    // A 401 means the access token was not accepted and nothing was done: renew it once and send again.
+    for (let attempt = 1; ; attempt += 1) {
+      const token = await this.accessToken();
+      const headers: Record<string, string> = {
+        Accept: 'application/json',
+        'User-Agent': USER_AGENT,
+        [API_KEY_HEADER]: `Bearer ${token}`,
+      };
+      if (business) headers[BUSINESS_HEADER] = business;
+      const init: RequestInit = { method, headers };
+      if (body !== undefined) {
+        headers['Content-Type'] = 'application/json';
+        init.body = body;
+      }
+      const result = await this.execute(method, url, init, idempotent ? 'retry' : 'once', async response => {
+        if (isRedirect(response.status)) {
+          await discardBody(response);
+          throw new UpstreamRedirectError(this.redactor.redact(redirectRefusedMessage(response, method)), {
+            status: response.status,
+            requestId: requestIdFrom(response.headers),
+          });
+        }
+        if (response.status === 401 && attempt === 1) {
+          await discardBody(response);
+          return { unauthorised: true as const };
+        }
+        if (!response.ok) {
+          // Sage's error body is read only for its code, compared with a fixed list; its text is never kept.
+          const { code, source, known } = await readErrorCode(response);
+          throw new SageHttpError({
+            status: response.status,
+            url: describeUrl(url),
+            retryAfter: response.headers.get('retry-after') ?? undefined,
+            requestId: requestIdFrom(response.headers),
+            code,
+            source,
+            known,
+          });
+        }
+        return { body: (await readResponseBody(response, this.maxResponseBytes)) as T };
+      });
+      if ('unauthorised' in result) {
+        this.dropAccessToken(token);
+        continue;
+      }
+      return result.body;
+    }
   }
 
   /**
-   * Run one logical request: limit concurrency, apply the timeout, and retry
-   * idempotent GETs on retryable statuses and transient network errors
-   * within the retry budget. `handle` runs while the concurrency slot is
-   * held, so body reads count against it.
+   * Run one logical request: limit concurrency, apply the timeout, and retry within the retry budget. `mode`:
+   * `retry` (a read, or a change with an idempotency id) is sent again on 429, 502-504 and transient network errors;
+   * `once` (any other change) only on 429, which Sage sends before doing anything; `token` (the token request) only
+   * when it never left this machine, since Sage may have rotated the refresh token we hold.
    */
   private async execute<R>(
     method: HttpMethod,
     url: string,
     init: RequestInit,
+    mode: 'retry' | 'once' | 'token',
     handle: (response: Response) => Promise<R>,
   ): Promise<R> {
-    const maxAttempts = method === 'GET' ? this.maxAttempts : 1;
     let slept = 0;
-
     for (let attempt = 1; ; attempt += 1) {
-      const canRetry = attempt < maxAttempts;
+      const canRetry = attempt < this.maxAttempts;
       let delayMs: number | undefined;
       const release = await this.semaphore.acquire();
       try {
@@ -276,31 +609,28 @@ export class SageClient implements UpstreamClient {
         try {
           response = await this.fetchImpl(url, { ...init, redirect: 'manual', signal });
         } catch (error) {
-          delayMs = canRetry && isTransientNetworkError(error) ? this.retryDelay(attempt, undefined, slept) : undefined;
-          if (delayMs === undefined) {
-            throw this.transportError(method, url, error);
-          }
+          const neverSent = isConnectionRefused(error);
+          const mayRepeat = mode === 'retry' || ((mode === 'token' || mode === 'once') && neverSent);
+          delayMs = canRetry && mayRepeat && isTransientNetworkError(error) ? this.retryDelay(attempt, undefined, slept) : undefined;
+          if (delayMs === undefined) throw this.transportError(method, error);
         }
 
         if (response) {
-          if (canRetry && RETRYABLE_STATUS.has(response.status)) {
-            delayMs = this.retryDelay(attempt, parseRetryAfterMs(response.headers.get('retry-after')), slept);
+          const retryable = response.status === 429 || (mode === 'retry' && RETRYABLE_STATUS.has(response.status));
+          if (canRetry && retryable) {
+            delayMs = this.retryDelay(attempt, parseRetryAfterMs(response.headers.get('retry-after'), this.now()), slept);
           }
           if (delayMs === undefined) {
             try {
               return await handle(response);
             } catch (error) {
-              // Failures while reading the body surface as raw fetch errors.
-              if (isTimeoutError(error)) {
-                throw this.transportError(method, url, error);
-              }
-              if (!isTransientNetworkError(error)) {
+              if (isTimeoutError(error)) throw this.transportError(method, error);
+              if (!isTransientNetworkError(error) || mode !== 'retry') {
+                if (isTransientNetworkError(error)) throw this.transportError(method, error);
                 throw error;
               }
               delayMs = canRetry ? this.retryDelay(attempt, undefined, slept) : undefined;
-              if (delayMs === undefined) {
-                throw this.transportError(method, url, error);
-              }
+              if (delayMs === undefined) throw this.transportError(method, error);
             }
           }
           await discardBody(response);
@@ -308,7 +638,6 @@ export class SageClient implements UpstreamClient {
       } finally {
         release();
       }
-      // Wait outside the concurrency slot.
       const wait = delayMs ?? 0;
       slept += wait;
       await this.sleep(wait);
@@ -316,9 +645,8 @@ export class SageClient implements UpstreamClient {
   }
 
   /**
-   * Delay before the next attempt: exponential backoff with jitter, or the
-   * server's Retry-After if longer. Undefined when the wait would exceed the
-   * remaining retry budget (the caller then gives up).
+   * Delay before the next attempt: exponential backoff with jitter, or the server's Retry-After if longer. Undefined
+   * when the wait would exceed the remaining retry budget (the caller then gives up).
    */
   private retryDelay(attempt: number, retryAfterMs: number | undefined, slept: number): number | undefined {
     const backoff = this.retryBaseDelayMs * 2 ** (attempt - 1) + Math.random() * this.retryBaseDelayMs;
@@ -327,14 +655,35 @@ export class SageClient implements UpstreamClient {
   }
 
   // Our own words with the method only: the address is configuration and is not quoted.
-  private transportError(method: HttpMethod, _url: string, error: unknown): Error {
+  private transportError(method: HttpMethod, error: unknown): Error {
     if (isTimeoutError(error)) {
       return new Error(this.redactor.redact(`Sage API request timed out after ${this.timeoutMs} ms (${method}).`));
     }
-    // Only a system error code (ECONNREFUSED, ENOTFOUND, ...) from the cause, never its message.
     const code = (error instanceof Error ? (error.cause as { code?: unknown } | undefined)?.code : undefined) ?? undefined;
     const shown = typeof code === 'string' && SHOWN_NETWORK_CODES.has(code) ? ` (${code})` : '';
     return new Error(this.redactor.redact(`Network error calling the Sage API (${method})${shown}.`), { cause: error });
+  }
+}
+
+/** A connection that was refused or could not be opened: nothing reached Sage. */
+function isConnectionRefused(error: unknown): boolean {
+  return error instanceof TypeError && causeCodes(error.cause).some(code => ['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT'].includes(code));
+}
+
+/**
+ * The `$dataCode` and `$source` of Sage's error body, each only when it is on our fixed lists (SAGE_ERROR_CODES, the
+ * field names we send); the rest of the body, the message above all, is never kept.
+ */
+async function readErrorCode(response: Response): Promise<{ code?: SageErrorCode; source?: string; known?: string }> {
+  try {
+    const { bytes } = await readUpTo(response, 16_384);
+    const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes));
+    const first = Array.isArray(parsed) ? parsed[0] : parsed;
+    const record = first && typeof first === 'object' ? (first as Record<string, unknown>) : {};
+    return { code: sageErrorCode(record.$dataCode), source: sageErrorSource(record.$source), known: knownSageMessage(record.$message) };
+  } catch {
+    await discardBody(response);
+    return {};
   }
 }
 
@@ -390,11 +739,8 @@ function isRedirect(status: number): boolean {
 }
 
 /** The redirect's Location is the vendor's text and is never quoted; only the status and our own request. */
-function redirectRefusedMessage(response: Response, method: HttpMethod, _url: string): string {
-  return (
-    `Sage API responded with a redirect (HTTP ${response.status}) for ${method}; ` +
-    'redirects are not followed. Check SAGE_BASE_URL.'
-  );
+function redirectRefusedMessage(response: Response, method: HttpMethod): string {
+  return `Sage API responded with a redirect (HTTP ${response.status}) for ${method}; redirects are not followed.`;
 }
 
 function isTimeoutError(error: unknown): boolean {
@@ -513,41 +859,30 @@ function trimTrailingSlash(value: string): string {
   return value.slice(0, end);
 }
 
-function assertSafeBaseUrl(baseUrl: string, allowCustomHost: boolean): void {
+function assertSafeUrl(value: string, name: string, allowCustomHost: boolean): void {
   let parsed: URL;
   try {
-    parsed = new URL(baseUrl);
+    parsed = new URL(value);
   } catch {
-    throw new ConfigError('SAGE_BASE_URL is not a valid URL.');
+    throw new ConfigError(`${name} is not a valid URL.`);
   }
-
-  if (parsed.username || parsed.password || baseUrl.includes('?') || baseUrl.includes('#')) {
-    throw new ConfigError('SAGE_BASE_URL must not contain credentials, a query string or a fragment.');
+  if (parsed.username || parsed.password || value.includes('?') || value.includes('#')) {
+    throw new ConfigError(`${name} must not contain credentials, a query string or a fragment.`);
   }
-
   if (isLocalHost(parsed.hostname) && (parsed.protocol === 'http:' || parsed.protocol === 'https:')) {
     return;
   }
-
   if (parsed.protocol !== 'https:') {
-    throw new ConfigError(
-      // The scheme is not quoted: it is part of a configuration value.
-      'Refusing to send the API key over a scheme other than https://. Use https:// (loopback http:// is allowed for local mocks).',
-    );
+    // The scheme is not quoted: it is part of a configuration value.
+    throw new ConfigError(`Refusing to send a token over a scheme other than https:// (${name}). Loopback http:// is allowed for local mocks.`);
   }
-
   const host = parsed.hostname.toLowerCase();
-  if (
-    UPSTREAM_HOST_SUFFIXES.length === 0 ||
-    allowCustomHost ||
-    UPSTREAM_HOST_SUFFIXES.some(suffix => host === suffix || host.endsWith(`.${suffix}`))
-  ) {
+  if (allowCustomHost || UPSTREAM_HOST_SUFFIXES.some(suffix => host === suffix || host.endsWith(`.${suffix}`))) {
     return;
   }
-
   // The host is not quoted: it is a configuration value.
   throw new ConfigError(
-    `Refusing to send the API key to that host: SAGE_BASE_URL must be on ${UPSTREAM_HOST_SUFFIXES.join(', ')}. ` +
+    `Refusing to send a token to that host: ${name} must be on ${UPSTREAM_HOST_SUFFIXES.join(', ')}. ` +
       'Set SAGE_ALLOW_CUSTOM_BASE_URL=true to allow another host.',
   );
 }

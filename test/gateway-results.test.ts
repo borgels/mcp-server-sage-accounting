@@ -8,7 +8,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { FRAGMENT_LENGTH, MAX_REDACT_DEPTH, redactDeep, SecretRedactor } from '../src/errors.js';
 import { createSageGateway, type GatewayToolResult } from '../src/gateway.js';
-import { BASE, gateway } from './helpers.js';
+import { BASE, gateway, iid, testGateway } from './helpers.js';
 
 const KEY = `tenant"a\\kEy-${'Q7'.repeat(10)}-ZZtop-0123456789`;
 const FRAGMENT = KEY.slice(0, 12);
@@ -63,37 +63,29 @@ const upstream: typeof fetch = async (input, init) => {
   const path = url.slice(BASE.length);
   if (init?.method === 'POST') return json({ id: 'new', echo: KEY, [KEY]: FRAGMENT }, 201);
   switch (path) {
-    case '/items/echo':
+    case `/contacts/${iid('echo')}`:
       return json({ name: KEY, fragment: FRAGMENT, [KEY]: 1, [`k ${FRAGMENT}`]: { deeper: [FRAGMENT, KEY] } });
-    case '/items/error':
+    case `/contacts/${iid('error')}`:
       return json({ message: `Rejected ${KEY}`, code: FRAGMENT, details: { [KEY]: FRAGMENT } }, 400);
-    case '/items/unauthorised':
+    case `/contacts/${iid('unauthorised')}`:
       return json({ code: FRAGMENT, error: FRAGMENT }, 401);
-    case '/items/big-error':
+    case `/contacts/${iid('big-error')}`:
       return new Response(`${' '.repeat(70_000)}${KEY}`, { status: 500, headers: { 'content-type': 'text/plain' } });
-    case '/items/big':
+    case `/contacts/${iid('big')}`:
       return new Response(`"${' '.repeat(2_000)}${KEY}"`, { status: 200, headers: { 'content-type': 'application/json' } });
-    case '/items/redirect':
+    case `/contacts/${iid('redirect')}`:
       return new Response(null, { status: 302, headers: { location: `https://elsewhere.test/${FRAGMENT}?k=${KEY}` } });
-    case '/items/network':
+    case `/contacts/${iid('network')}`:
       throw new TypeError(`fetch failed for ${KEY}`, { cause: Object.assign(new Error(`connect ${FRAGMENT}`), { code: FRAGMENT }) });
-    case '/items/combined':
-      return json({ name: 'ok' });
-    case '/items/combined/history':
-      return json({ message: `history rejected ${FRAGMENT}`, code: FRAGMENT }, 401);
-    case '/items/combined-redirect':
-      return json({ name: 'ok' });
-    case '/items/combined-redirect/history':
-      return new Response(null, { status: 307, headers: { location: `/${FRAGMENT}` } });
     default:
       return json({ message: `no stub ${KEY}` }, 404);
   }
 };
 
 describe('the key never leaves an instance', () => {
-  it('holds for every channel: results, errors, nested failures and audit records', async () => {
+  it('holds for every channel: results, errors and audit records', async () => {
     const records: unknown[] = [];
-    const gw = createSageGateway({
+    const gw = testGateway({
       apiKey: KEY,
       baseUrl: BASE,
       fetchImpl: upstream,
@@ -102,17 +94,13 @@ describe('the key never leaves an instance', () => {
       policy: { enableWrites: true, audit: record => void records.push(record) },
     });
     const results: GatewayToolResult[] = [];
-    for (const itemId of ['echo', 'error', 'unauthorised', 'big-error', 'big', 'redirect', 'network', 'missing']) {
-      results.push(await gw.callTool('get_item', { itemId }, { caller: `caller ${KEY}`, requestId: FRAGMENT }));
+    for (const name of ['echo', 'error', 'unauthorised', 'big-error', 'big', 'redirect', 'network', 'missing']) {
+      results.push(await gw.callTool('get_contact', { contactId: iid(name) }, { caller: `caller ${KEY}`, requestId: FRAGMENT }));
     }
-    const combined = await gw.callTool('get_item', { itemId: 'combined', includeHistory: true });
-    const redirected = await gw.callTool('get_item', { itemId: 'combined-redirect', includeHistory: true });
-    results.push(combined, redirected, await gw.callTool('create_item', { name: KEY }));
-    results.push(await gw.callTool(`get_item ${KEY}`, {}), await gw.callTool('get_item', { itemId: 'x', [KEY]: FRAGMENT }));
+    results.push(await gw.callTool('create_contact', { name: KEY }));
+    results.push(await gw.callTool(`get_item ${KEY}`, {}), await gw.callTool('get_contact', { contactId: iid('x'), [KEY]: FRAGMENT }));
 
     expect(results[0]?.isError).toBeUndefined();
-    expect(combined.structuredContent).toMatchObject({ history: { error: 'Sage API request failed with HTTP 401' } });
-    expect(redirected.structuredContent).toMatchObject({ history: { error: 'Sage API request failed.' } });
     expect(records.length).toBeGreaterThan(10);
     // The whole key is gone from every result. The piece the upstream echoed in its data is passed on as it came.
     expect(holdsKey(results)).toBe(false);
@@ -133,8 +121,8 @@ describe('the key never leaves an instance', () => {
       process.env[name] = KEY;
       try {
         // Without a host policy the environment applies: the bad value fails at creation or at the call.
-        const gw = createSageGateway({ apiKey: KEY, baseUrl: BASE, fetchImpl: upstream });
-        answers.push(await gw.callTool('create_item', { name: 'x' }));
+        const gw = testGateway({ apiKey: KEY, baseUrl: BASE, fetchImpl: upstream });
+        answers.push(await gw.callTool('create_contact', { name: 'x' }));
       } catch (error) {
         answers.push((error as Error).message);
       }
@@ -159,8 +147,8 @@ describe('redactDeep', () => {
 
 describe('the data in the text block', () => {
   it('carries the redacted structured content as compact JSON after the summary', async () => {
-    const gw = createSageGateway({ apiKey: KEY, baseUrl: BASE, fetchImpl: upstream, maxAttempts: 1 });
-    const result = await gw.callTool('get_item', { itemId: 'echo' });
+    const gw = testGateway({ apiKey: KEY, baseUrl: BASE, fetchImpl: upstream, maxAttempts: 1 });
+    const result = await gw.callTool('get_contact', { contactId: iid('echo') });
     expect(result.isError).toBeUndefined();
     expect(result.content).toHaveLength(1);
     const [summary, data, ...rest] = result.content[0]!.text.split('\n\n');
@@ -174,16 +162,16 @@ describe('the data in the text block', () => {
   });
 
   it('gives a client that reads only the text the data', async () => {
-    const { gw } = gateway({ [`GET ${BASE}/items/7`]: { body: { id: '7', name: 'Testvare Blå' } } });
-    const result = await gw.callTool('get_item', { itemId: '7' });
+    const { gw } = gateway({ [`GET ${BASE}/contacts/${iid('7')}`]: { body: { id: '7', name: 'Testvare Blå' } } });
+    const result = await gw.callTool('get_contact', { contactId: iid('7') });
     expect(result.isError, result.content[0]?.text).toBeUndefined();
     expect(result.content[0]!.text).toContain('"name":"Testvare Blå"');
     expect(result.content[0]!.text.endsWith(JSON.stringify(result.structuredContent))).toBe(true);
   });
 
   it('leaves error results with their text only', async () => {
-    const gw = createSageGateway({ apiKey: KEY, baseUrl: BASE, fetchImpl: upstream, maxAttempts: 1 });
-    const result = await gw.callTool('get_item', { itemId: 'error' });
+    const gw = testGateway({ apiKey: KEY, baseUrl: BASE, fetchImpl: upstream, maxAttempts: 1 });
+    const result = await gw.callTool('get_contact', { contactId: iid('error') });
     expect(result.isError).toBe(true);
     expect(result.structuredContent).toBeUndefined();
     expect(result.content[0]!.text).not.toContain('\n\n{');

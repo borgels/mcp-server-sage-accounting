@@ -140,13 +140,32 @@ function errorFields(summary: ReturnType<typeof auditErrorSummary>) {
 }
 
 /** Identifier fields logged in clear text: they are opaque ids, not secrets. Extend per tool. */
-const ID_FIELDS = ['itemId'] as const;
+const ID_FIELDS = [
+  'businessId',
+  'contactId',
+  'quoteId',
+  'invoiceId',
+  'creditNoteId',
+  'productId',
+  'bankAccountId',
+  'ledgerAccount',
+  'recordId',
+  'kind',
+  'context',
+  'type',
+  'status',
+  'date',
+  'fromDate',
+  'toDate',
+  'asOf',
+  'draft',
+] as const;
 
 /** Free-text fields are hashed so user-written text does not land in the log. */
-const FREE_TEXT_FIELDS = ['name', 'query'] as const;
+const FREE_TEXT_FIELDS = ['name', 'search', 'reference', 'invoiceNumber'] as const;
 
 /** Write payload objects: only their field names are logged. */
-const PAYLOAD_FIELDS = ['body', 'patch'] as const;
+const PAYLOAD_FIELDS = ['fields'] as const;
 
 /** Build the audit `target` for a tool input. Values not listed above are not logged. */
 export function auditTarget(input: unknown): Record<string, unknown> | undefined {
@@ -161,6 +180,11 @@ export function auditTarget(input: unknown): Record<string, unknown> | undefined
     if (value[field] !== undefined) {
       target[field] = value[field];
     }
+  }
+
+  // Lists (lines, allocations): their number only, never their content.
+  for (const field of ['lines', 'invoices'] as const) {
+    if (Array.isArray(value[field])) target[`${field}Count`] = (value[field] as unknown[]).length;
   }
 
   for (const field of FREE_TEXT_FIELDS) {

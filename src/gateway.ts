@@ -13,6 +13,7 @@ import { ConfigError } from './config-env.js';
 import { failureMetadata, formatUnknownError, redactDeep, SecretRedactor, vendorRequestId, type FailureMetadata, type Redactor } from './errors.js';
 import { fixedOutputs, withheldBatchResult, withheldResult } from './fallbacks.js';
 import { admitsKey, keyRefusedText, leaksSecret, sealedError } from './key-admission.js';
+import { isBusinessId } from './sage/values.js';
 import { batchChangedNothing, batchSummary, MAX_BATCH_ITEMS } from './batch.js';
 import { FUNCTIONS_VERSION, type FunctionId } from './functions.js';
 import {
@@ -23,6 +24,7 @@ import {
   findTool,
   validateStartupConfig,
   type CallContext,
+  type SageChangeSpec,
   type ToolDefinition,
   type UpstreamOperation,
 } from './tools/sage.js';
@@ -34,9 +36,9 @@ import {
  * instance policy and audit are shared with the MCP server in
  * src/tools/sage.ts.
  *
- * Several gateway instances (for sage one per tenant) can run in one
+ * Several gateway instances (for example one per tenant) can run in one
  * process. Each instance uses only the credentials passed to
- * createSageGateway (never SAGE_API_KEY or SAGE_BASE_URL from the
+ * createSageGateway (never SAGE_CLIENT_SECRET, SAGE_REFRESH_TOKEN or SAGE_BUSINESS_ID from the
  * environment) and redacts errors with its own secrets only.
  *
  * Instance policy (writes, disabled tools, audit) comes from the host when it
@@ -49,6 +51,7 @@ import {
  */
 
 export type { AuditSink, InstancePolicy } from './sage/policy.js';
+export type { SageChangeSpec, SageChangeAction, SageChangeRecord, SageLogField, SageLogFieldType } from './tools/sage.js';
 export { ACT_AS_REFUSALS, ACT_AS_TEXTS } from './act-as.js';
 export { MAX_BATCH_ITEMS } from './batch.js';
 export { FUNCTIONS, FUNCTIONS_VERSION, functionLabelProblems, isFunctionId } from './functions.js';
@@ -149,6 +152,14 @@ export interface GatewayToolCatalogEntry {
   readonly functions: readonly FunctionId[];
   readonly upstream: readonly GatewayUpstreamOperation[];
   /**
+   * Write tools only: what the change does (action, record, `movesMoney`, and the input fields a host may log before
+   * the change is sent, each with its type). `movesMoney` is false for every tool: Sage Accounting's API moves no
+   * money.
+   */
+  readonly change?: SageChangeSpec;
+  /** True when a person should confirm each call outside the chat. False for every tool here. */
+  readonly requiresConfirmation: boolean;
+  /**
    * True when the tool can read more than its name says (anything in the
    * system, chosen by the input). A host that grants tools per role gives a
    * broad tool only to roles that may read everything. From the tool table
@@ -157,11 +168,24 @@ export interface GatewayToolCatalogEntry {
   readonly broad: boolean;
 }
 
-export interface SageGatewayOptions extends Omit<SageClientOptions, 'apiKey' | 'baseUrl' | 'credentialEnv'> {
-  /** API key of this instance. Required; never read from the environment. */
-  apiKey: string;
-  /** API base URL of this instance. Required; never read from the environment. */
-  baseUrl: string;
+export interface SageGatewayOptions
+  extends Omit<SageClientOptions, 'clientId' | 'clientSecret' | 'refreshToken' | 'businessId' | 'allowedBusinessIds' | 'credentialEnv'> {
+  /** The app's client id at Sage. Required; never read from the environment. */
+  clientId: string;
+  /** The app's client secret. Required; a secret. */
+  clientSecret: string;
+  /**
+   * The refresh token the person's consent gave. Required; a secret. Sage replaces it at every renewal: save the new
+   * one from `onRefreshToken` before the next call.
+   */
+  refreshToken: string;
+  /** The business (X-Business) every call is made in: Sage's 32-character business id. Required. */
+  businessId: string;
+  /**
+   * Other businesses of the same Sage login that `select_business` may switch this instance to. Default none: the
+   * instance works in `businessId` only.
+   */
+  allowedBusinessIds?: readonly string[];
   /**
    * Instance policy from the host. When given, the instance reads no policy
    * or audit variables from the environment (see InstancePolicy). A host
@@ -240,6 +264,8 @@ export const sageToolCatalog: readonly GatewayToolCatalogEntry[] = deepFreeze(
   SAGE_TOOLS.map(tool => ({
     ...toGatewayDefinition(tool),
     upstream: tool.upstream.map(operation => ({ ...operation })),
+    ...(tool.change ? { change: { ...tool.change, logFields: tool.change.logFields.map(field => ({ ...field })) } } : {}),
+    requiresConfirmation: tool.requiresConfirmation === true,
     broad: tool.broad === true,
   })),
 );
@@ -247,78 +273,109 @@ export const sageToolCatalog: readonly GatewayToolCatalogEntry[] = deepFreeze(
 /**
  * What the server says about itself for a host that labels and checks tools: the version of the business function
  * list its tools are labelled against (src/functions.ts), and the vendor's API version when it is known (`"v2"`, a
- * date), so a host can see when either has changed. The Sage API has no version of its own, so it is null here.
+ * date), so a host can see when either has changed. Sage Accounting's API is v3.1.
  */
 export interface GatewayServerInfo {
   readonly functionsVersion: number;
   readonly vendorApi: string | null;
 }
 
-export const sageServerInfo: GatewayServerInfo = Object.freeze({ functionsVersion: FUNCTIONS_VERSION, vendorApi: null });
+export const sageServerInfo: GatewayServerInfo = Object.freeze({ functionsVersion: FUNCTIONS_VERSION, vendorApi: 'v3.1' });
 
-function requiredCredential(options: SageGatewayOptions, name: 'apiKey' | 'baseUrl'): string {
+/** What the host gave as secrets, in every form: every error is masked against them. */
+function givenSecrets(options: unknown): string[] {
+  const record = (options && typeof options === 'object' ? options : {}) as Record<string, unknown>;
+  return [record.clientSecret, record.refreshToken].flatMap(value => (typeof value === 'string' ? [value, value.trim()] : []));
+}
+
+/** A secret as the gateway admits it (src/key-admission.ts), or a refusal that holds no piece of it. */
+function admittedSecret(options: SageGatewayOptions, name: 'clientSecret' | 'refreshToken'): string {
   const value: unknown = (options as Partial<SageGatewayOptions> | undefined)?.[name];
   if (typeof value !== 'string' || value.trim() === '') {
-    throw new ConfigError(
-      `createSageGateway requires options.${name}. Embedded instances do not read credentials from the environment.`,
-    );
+    throw new ConfigError(`createSageGateway requires options.${name}. Embedded instances do not read credentials from the environment.`);
   }
-  // Key admission (src/key-admission.ts): printable ASCII of 16 characters or more, sharing no piece with any text of
-  // ours. Checked before anything is built from the key; the refusal is a fixed text that holds no piece of it.
-  if (name === 'apiKey' && !admitsKey(value.trim())) {
-    throw new ConfigError(keyRefusedText(value.trim()));
+  if (!admitsKey(value.trim())) throw new ConfigError(keyRefusedText(value.trim()));
+  return value.trim();
+}
+
+function requiredClientId(options: SageGatewayOptions): string {
+  const value: unknown = (options as Partial<SageGatewayOptions> | undefined)?.clientId;
+  if (typeof value !== 'string' || !/^[!-~]{1,200}$/.test(value.trim())) {
+    throw new ConfigError('createSageGateway requires options.clientId. Embedded instances do not read credentials from the environment.');
   }
   return value.trim();
 }
 
+function requiredBusiness(options: SageGatewayOptions): string {
+  const value: unknown = (options as Partial<SageGatewayOptions> | undefined)?.businessId;
+  if (typeof value !== 'string' || !isBusinessId(value.trim())) {
+    throw new ConfigError('createSageGateway requires options.businessId (32 hexadecimal characters, from GET /businesses).');
+  }
+  return value.trim().toLowerCase();
+}
+
+interface SageCredentials {
+  clientId: string;
+  clientSecret: string;
+  refreshToken: string;
+  businessId: string;
+}
+
 /**
- * Create one gateway instance. `apiKey` and `baseUrl` are required and
+ * Create one gateway instance for one person's Sage login in one business. `clientId`, `clientSecret`,
+ * `refreshToken` and `businessId` are required and
  * are the only credentials the instance uses; a missing value fails here.
  */
 export function createSageGateway(options: SageGatewayOptions) {
-  let apiKey: string | undefined;
-  let guard: Redactor | undefined;
-  // What the host gave, admitted or not: every error is masked against it.
-  const given: unknown = (options as Partial<SageGatewayOptions> | undefined)?.apiKey;
-  const secrets = typeof given === 'string' ? [given, given.trim()] : [];
+  let firstSecret: string | undefined;
+  const guard = new SecretRedactor();
+  const secrets = givenSecrets(options);
+  const refusal = () => keyRefusedText(firstSecret ?? '');
   try {
-    // Admission first, before a redactor is built from the key.
-    apiKey = requiredCredential(options, 'apiKey');
+    // Every secret is known to the guard before any validation that can throw.
+    for (const form of secrets) guard.addSecret(form);
+    // Admission of the secrets, before a redactor is built from them.
+    const clientSecret = admittedSecret(options, 'clientSecret');
+    firstSecret = clientSecret;
+    const refreshToken = admittedSecret(options, 'refreshToken');
+    if (refreshToken === clientSecret) throw new ConfigError(refusal());
+    const credentials: SageCredentials = {
+      clientId: requiredClientId(options),
+      clientSecret,
+      refreshToken,
+      businessId: requiredBusiness(options),
+    };
     // Our own fixed texts, the tool list and a construction error are checked by piece (forRecords): none of them
-    // holds text from a caller or from the system.
-    guard = new SecretRedactor().addSecret(apiKey).forRecords;
-    // The fixed outputs of the sink check (src/fallbacks.ts) must hold no piece of the key.
-    if (leaksSecret(fixedOutputs(), guard)) {
-      throw new ConfigError(keyRefusedText(apiKey));
-    }
-    const gateway = buildGateway(options, apiKey);
+    // holds text from a caller or from the system. The fixed outputs (src/fallbacks.ts) must hold no piece of a key.
+    if (leaksSecret(fixedOutputs(), guard.forRecords)) throw new ConfigError(refusal());
+    const gateway = buildGateway(options, credentials);
     // The tool list leaves the gateway as it is: a key that shares a piece with it is refused.
-    if (leaksSecret(gateway.tools, guard)) {
-      throw new ConfigError(keyRefusedText(apiKey));
-    }
+    if (leaksSecret(gateway.tools, guard.forRecords)) throw new ConfigError(refusal());
     return gateway;
   } catch (error) {
     const raw = error instanceof Error ? error.message : String(error);
-    let message = raw;
-    if (guard && apiKey !== undefined) {
-      // Redacted, then checked whole as the very last step: a message that still holds a piece of the key becomes
-      // the fixed refusal.
-      message = guard.redact(raw);
-      if (leaksSecret(message, guard)) message = keyRefusedText(apiKey);
-    }
+    // Redacted, then checked whole as the very last step: a message that still holds a piece of a key becomes the
+    // fixed refusal.
+    let message = guard.forRecords.redact(raw);
+    if (leaksSecret(message, guard.forRecords)) message = refusal();
     // A fresh error in final form (src/key-admission.ts, sealedError): no cause, a stack without frames, and name,
-    // message and stack masked against the key. Then the sink check on the finished object.
+    // message and stack masked against every key. Then the sink check on the finished object.
     const final = sealedError(error instanceof ConfigError ? new ConfigError(message) : new Error(message), ...secrets);
-    if (guard && apiKey !== undefined && leaksSecret(final, guard)) {
-      throw sealedError(new ConfigError(keyRefusedText(apiKey)), ...secrets);
-    }
+    if (leaksSecret(final, guard.forRecords)) throw sealedError(new ConfigError(refusal()), ...secrets);
     throw final;
   }
 }
 
-function buildGateway(options: SageGatewayOptions, apiKey: string) {
-  const baseUrl = requiredCredential(options, 'baseUrl');
-  const { policy: hostPolicy, ...clientOptions } = options;
+function buildGateway(options: SageGatewayOptions, credentials: SageCredentials) {
+  const {
+    policy: hostPolicy,
+    clientId: _c,
+    clientSecret: _s,
+    refreshToken: _r,
+    businessId: _b,
+    allowedBusinessIds,
+    ...clientOptions
+  } = options;
   const policy =
     hostPolicy === undefined ? undefined : resolveInstancePolicy(hostPolicy, SAGE_TOOLS.map(tool => tool.name));
   if (policy === undefined) {
@@ -328,8 +385,9 @@ function buildGateway(options: SageGatewayOptions, apiKey: string) {
   }
   const client = new SageClient({
     ...clientOptions,
-    apiKey,
-    baseUrl,
+    ...credentials,
+    // Only the host's own list: the gateway never switches to a business it was not given.
+    allowedBusinessIds: [credentials.businessId, ...(Array.isArray(allowedBusinessIds) ? allowedBusinessIds : [])],
     credentialEnv: {},
     // Under a host's policy nothing is read from the environment, this switch included.
     ...(policy ? { allowCustomBaseUrl: clientOptions.allowCustomBaseUrl ?? false } : {}),
