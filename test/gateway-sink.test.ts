@@ -3,9 +3,9 @@
 // matched against whole secrets only, see test/gateway-whole-secret.test.ts). The round-7 counterexamples and keys
 // spliced from real outputs.
 import { describe, expect, it } from 'vitest';
-import { createExampleGateway } from '../src/gateway.js';
+import { createSageGateway } from '../src/gateway.js';
 import { visibleTexts } from '../src/key-admission.js';
-import { BASE } from './helpers.js';
+import { BASE, iid, testGateway } from './helpers.js';
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
@@ -27,8 +27,8 @@ function leaked(key: string, outputs: unknown[]): string[] {
 
 const upstream: typeof fetch = async input => {
   const path = (String(input).split('?')[0] ?? '').slice(BASE.length);
-  if (path === '/items/i1') return json({ id: 'i1', name: 'Item one', status: 'open', riskLevel: 'low' });
-  if (path === '/items') return json({ id: 'i2', name: 'n' }, 201);
+  if (path === `/contacts/${iid('i1')}`) return json({ id: 'i1', name: 'Item one', status: 'open', riskLevel: 'low' });
+  if (path === '/contacts') return json({ id: iid('i2'), name: 'n' }, 201);
   return json({ message: 'no stub' }, 404);
 };
 
@@ -43,9 +43,9 @@ function holdsKey(key: string, outputs: unknown[]): boolean {
  */
 async function outputs(apiKey: string): Promise<{ refused?: string; outputs: unknown[]; results: unknown[] }> {
   const records: unknown[] = [];
-  let gw: ReturnType<typeof createExampleGateway>;
+  let gw: ReturnType<typeof createSageGateway>;
   try {
-    gw = createExampleGateway({
+    gw = testGateway({
       apiKey,
       baseUrl: BASE,
       fetchImpl: upstream,
@@ -56,11 +56,11 @@ async function outputs(apiKey: string): Promise<{ refused?: string; outputs: unk
     return { refused: (error as Error).message, outputs: [(error as Error).message, (error as Error).name], results: [] };
   }
   const results = [
-    await gw.callTool('get_item', { itemId: 'i1' }, { caller: 'person-1', requestId: 'r1' }),
-    await gw.callTool('create_item', { name: 'n' }, { caller: 'person-1', requestId: 'r2' }),
-    await gw.callTool('get_item', { itemId: 'missing' }),
+    await gw.callTool('get_contact', { contactId: iid('i1') }, { caller: 'person-1', requestId: 'r1' }),
+    await gw.callTool('create_customer', { name: 'n' }, { caller: 'person-1', requestId: 'r2' }),
+    await gw.callTool('get_contact', { contactId: iid('missing') }),
     await gw.callTool('no_such_tool', {}),
-    await gw.callTool('get_item', { unknown: 1 }),
+    await gw.callTool('get_contact', { unknown: 1 }),
   ];
   return { outputs: [gw.tools, ...records], results };
 }
@@ -84,12 +84,12 @@ describe('the sink check', () => {
 
   it('refuses a key that is not printable ASCII before anything is built from it', () => {
     for (const apiKey of ['URI malformedQz7pX2vK9mWb\uD800', 'Zq7pX2vK9mWb4TnRé', 'Zq7pX2 vK9mWb4TnR8y']) {
-      expect(() => createExampleGateway({ apiKey, baseUrl: BASE }), apiKey).toThrow(/key was refused/);
+      expect(() => testGateway({ apiKey, baseUrl: BASE }), apiKey).toThrow(/key was refused/);
     }
   });
 
   it('refuses a key that shares a piece with the tool list', () => {
-    expect(() => createExampleGateway({ apiKey: 'riskLevelQz7pX2vK9mWb', baseUrl: BASE })).toThrow(/key was refused/);
+    expect(() => testGateway({ apiKey: 'riskLevelQz7pX2vK9mWb', baseUrl: BASE })).toThrow(/key was refused/);
   });
 
   it('holds for keys spliced from the outputs of a normal session', async () => {
@@ -103,7 +103,7 @@ describe('the sink check', () => {
     };
     const filler = (n: number) => Array.from({ length: n }, () => String.fromCharCode(0x30 + random(43))).join('');
     let admitted = 0;
-    for (let round = 0; round < 60; round += 1) {
+    for (let round = 0; round < 600; round += 1) {
       const text = texts[random(texts.length)]!;
       const start = random(text.length - 5);
       const window = text.slice(start, start + 6);
@@ -120,19 +120,20 @@ describe('the sink check', () => {
 
 describe('failure texts', () => {
   it('replaces texts in failure lists of a successful answer, for reads and writes', async () => {
-    const gw = createExampleGateway({
+    const gw = testGateway({
       apiKey: PLAIN,
       baseUrl: BASE,
       maxAttempts: 1,
       policy: { enableWrites: true },
       fetchImpl: async () => json({ data: { failures: ['Vendor diagnostic'], errors: ['Vendor diagnostic'] } }),
     });
-    for (const result of [await gw.callTool('get_item', { itemId: 'x' }), await gw.callTool('create_item', { name: 'n' })]) {
-      expect(JSON.stringify(result)).not.toContain('Vendor');
-      expect(result.structuredContent).toMatchObject({
-        data: { failures: [{ message: 'Example API request failed.' }], errors: [{ message: 'Example API request failed.' }] },
-      });
-    }
+    const read = await gw.callTool('get_contact', { contactId: iid('x') });
+    expect(JSON.stringify(read)).not.toContain('Vendor');
+    expect(read.structuredContent).toMatchObject({
+      data: { failures: [{ message: 'Sage API request failed.' }], errors: [{ message: 'Sage API request failed.' }] },
+    });
+    // A change answers in its own form: nothing of the body but the fields it names.
+    expect(JSON.stringify(await gw.callTool('create_customer', { name: 'n' }))).not.toContain('Vendor');
   });
 });
 
@@ -146,7 +147,7 @@ describe('round 8', () => {
     ] as const) {
       let caught: Error | undefined;
       try {
-        createExampleGateway({ apiKey, baseUrl });
+        testGateway({ apiKey, baseUrl });
       } catch (error) {
         caught = error as Error;
       }
@@ -164,17 +165,17 @@ describe('round 8', () => {
       { data: { failures: [{ reason: 'Vendor diagnostic' }], errors: [{ code: 'Vendor diagnostic' }] } },
       { failures: [{ code: 'Vendor diagnostic' }] },
     ]) {
-      const gw = createExampleGateway({
+      const gw = testGateway({
         apiKey: PLAIN,
         baseUrl: BASE,
         maxAttempts: 1,
         policy: { enableWrites: true },
         fetchImpl: async () => json(body),
       });
-      for (const result of [await gw.callTool('get_item', { itemId: 'x' }), await gw.callTool('create_item', { name: 'n' })]) {
-        expect(JSON.stringify(result)).not.toContain('Vendor');
-        expect(JSON.stringify(result.structuredContent)).toContain('"message":"Example API request failed."');
-      }
+      const read = await gw.callTool('get_contact', { contactId: iid('x') });
+      expect(JSON.stringify(read)).not.toContain('Vendor');
+      expect(JSON.stringify(read.structuredContent)).toContain('"message":"Sage API request failed."');
+      expect(JSON.stringify(await gw.callTool('create_customer', { name: 'n' }))).not.toContain('Vendor');
     }
   });
 
@@ -186,8 +187,8 @@ describe('round 8', () => {
       },
       async () => new Response(null, { status: 302, headers: { location: 'https://elsewhere.invalid/' } }),
     ] as Array<typeof fetch>) {
-      const gw = createExampleGateway({ apiKey: PLAIN, baseUrl: ADDRESS, allowCustomBaseUrl: true, maxAttempts: 1, fetchImpl });
-      const result = await gw.callTool('get_item', { itemId: 'x' });
+      const gw = testGateway({ apiKey: PLAIN, baseUrl: ADDRESS, allowCustomBaseUrl: true, maxAttempts: 1, fetchImpl });
+      const result = await gw.callTool('get_contact', { contactId: iid('x') });
       expect(result.isError).toBe(true);
       expect(JSON.stringify(result)).not.toContain('vendor-name');
     }

@@ -1,48 +1,61 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "io.github.borgels/mcp-server-example",
-  "title": "Example",
-  "description": "Unofficial MCP server for the Example API.",
+  "name": "io.github.borgels/mcp-server-sage-accounting",
+  "title": "Sage Accounting",
+  "description": "Unofficial MCP server for Sage Accounting: receivables, balances, invoices, payments.",
   "repository": {
-    "url": "https://github.com/borgels/mcp-server-example",
+    "url": "https://github.com/borgels/mcp-server-sage-accounting",
     "source": "github"
   },
-  "version": "0.8.1",
+  "version": "0.1.0",
   "packages": [
     {
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
-      "identifier": "mcp-server-example",
-      "version": "0.8.1",
+      "identifier": "mcp-server-sage-accounting",
+      "version": "0.1.0",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"
       },
       "environmentVariables": [
         {
-          "name": "EXAMPLE_API_KEY",
-          "description": "API key for the Example API.",
+          "name": "SAGE_CLIENT_ID",
+          "description": "Client ID of your Sage Developer app.",
+          "isRequired": true
+        },
+        {
+          "name": "SAGE_CLIENT_SECRET",
+          "description": "Client secret of your Sage Developer app.",
           "isRequired": true,
           "isSecret": true
         },
         {
-          "name": "EXAMPLE_BASE_URL",
-          "description": "Base URL of the Example API.",
-          "isRequired": true,
-          "placeholder": "https://api.vendor.test/v1"
+          "name": "SAGE_REFRESH_TOKEN",
+          "description": "OAuth refresh token for the Sage user. Rotates at every renewal; prefer SAGE_REFRESH_TOKEN_FILE.",
+          "isSecret": true
         },
         {
-          "name": "EXAMPLE_ENABLE_WRITES",
+          "name": "SAGE_REFRESH_TOKEN_FILE",
+          "description": "File holding the refresh token; each rotated token is written back to it.",
+          "format": "filepath"
+        },
+        {
+          "name": "SAGE_BUSINESS_ID",
+          "description": "The business to work in (32 hex characters). Default: the user's only or lead business."
+        },
+        {
+          "name": "SAGE_ENABLE_WRITES",
           "description": "Enable the write tools.",
           "format": "boolean",
           "default": "false"
         },
         {
-          "name": "EXAMPLE_DISABLED_TOOLS",
+          "name": "SAGE_DISABLED_TOOLS",
           "description": "Comma-separated tool names to disable."
         },
         {
-          "name": "EXAMPLE_AUDIT_LOG",
+          "name": "SAGE_AUDIT_LOG",
           "description": "Path of the JSONL audit log. Write tools refuse to run if it cannot be written.",
           "format": "filepath"
         }
