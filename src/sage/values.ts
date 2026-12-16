@@ -23,9 +23,12 @@ export function isIsoDate(value: unknown): value is string {
   return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
 }
 
-/** Today's date in UTC, YYYY-MM-DD. */
+/** The business's day: Sage Accounting serves the UK and Ireland, both on London time. */
+const LONDON_DAY = new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/London', year: 'numeric', month: '2-digit', day: '2-digit' });
+
+/** Today's date in the UK and Ireland (Europe/London), YYYY-MM-DD: just after midnight in London it is already tomorrow. */
 export function today(now: number = Date.now()): string {
-  return new Date(now).toISOString().slice(0, 10);
+  return LONDON_DAY.format(new Date(now));
 }
 
 /** The date `days` days after `date` (before, when negative). */
@@ -131,50 +134,68 @@ export interface FinancialYearSettings {
 export interface FinancialYear {
   readonly start: string;
   readonly end: string;
+  /**
+   * True when the year is taken to start when the accounts in Sage start (a short or long first year). Sage gives the
+   * day the business started in Sage, not necessarily the start of its first accounting period.
+   */
+  readonly fromAccountsStart: boolean;
 }
 
 /** The longest first financial year: in the UK and Ireland a first accounting period can run to 18 months. */
 export const LONGEST_FIRST_YEAR_MONTHS = 18;
 
+/** A year end moved by whole months; a year end on the last day of a month stays on the last day (28/29 February). */
+export function shiftYearEnd(end: string, months: number): string {
+  const moved = addMonths(end, months);
+  return isMonthEnd(end) ? monthEnd(moved) : moved;
+}
+
+function isMonthEnd(day: string): boolean {
+  return addDays(day, 1).slice(8, 10) === '01';
+}
+
+function monthEnd(day: string): string {
+  return addDays(addMonths(`${day.slice(0, 8)}01`, 1), -1);
+}
+
 /**
  * The financial year that ends on `end`. A year runs twelve months back from its end, unless the accounts start
  * inside that year (a short first year) or start before it but no more than 18 months before the end (a long first
- * year): then it starts when the accounts start. Never the calendar year.
+ * year): then it starts when the accounts start, and says so. Never the calendar year.
  */
 export function yearEndingOn(end: string, accountsStart: string | null): FinancialYear {
-  const twelve = addDays(addMonths(end, -12), 1);
-  if (accountsStart && isIsoDate(accountsStart) && accountsStart <= end) {
-    const earliestLong = addDays(addMonths(end, -LONGEST_FIRST_YEAR_MONTHS), 1);
-    if (accountsStart >= earliestLong) return { start: accountsStart, end };
+  const twelve = addDays(shiftYearEnd(end, -12), 1);
+  if (accountsStart && isIsoDate(accountsStart) && accountsStart <= end && accountsStart !== twelve) {
+    const earliestLong = addDays(shiftYearEnd(end, -LONGEST_FIRST_YEAR_MONTHS), 1);
+    if (accountsStart >= earliestLong) return { start: accountsStart, end, fromAccountsStart: true };
   }
-  return { start: twelve, end };
-}
-
-/** The current financial year, from the business's financial settings. */
-export function currentFinancialYear(settings: FinancialYearSettings): FinancialYear {
-  return yearEndingOn(settings.yearEnd, settings.accountsStart);
-}
-
-/** The financial year before the current one (never before the accounts start). */
-export function previousFinancialYear(settings: FinancialYearSettings): FinancialYear {
-  const current = currentFinancialYear(settings);
-  const end = addDays(current.start, -1);
-  return yearEndingOn(end, settings.accountsStart);
+  return { start: twelve, end, fromAccountsStart: false };
 }
 
 /**
- * The financial year that holds `day`, counted from the current one: later years run twelve months each, earlier
- * ones as yearEndingOn says. Undefined for a day before the accounts start.
+ * The financial year that holds `day`, counted from the year ending on the business's year end: later years run
+ * twelve months each, earlier ones as yearEndingOn says. Undefined for a day before the accounts start.
  */
 export function financialYearOf(day: string, settings: FinancialYearSettings): FinancialYear | undefined {
   if (settings.accountsStart && day < settings.accountsStart) return undefined;
-  let year = currentFinancialYear(settings);
+  let year = yearEndingOn(settings.yearEnd, settings.accountsStart);
   for (let guard = 0; guard < 200 && day > year.end; guard += 1) {
-    const end = addMonths(year.end, 12);
-    year = { start: addDays(year.end, 1), end };
+    year = { start: addDays(year.end, 1), end: shiftYearEnd(year.end, 12), fromAccountsStart: false };
   }
   for (let guard = 0; guard < 200 && day < year.start; guard += 1) {
     year = yearEndingOn(addDays(year.start, -1), settings.accountsStart);
   }
   return day >= year.start && day <= year.end ? year : undefined;
+}
+
+/** The current financial year: the one that holds today (Sage's year end may already be past). */
+export function currentFinancialYear(settings: FinancialYearSettings, now: number = Date.now()): FinancialYear {
+  return financialYearOf(today(now), settings) ?? yearEndingOn(settings.yearEnd, settings.accountsStart);
+}
+
+/** The financial year before the current one; null when the current one is the first (the accounts start in it). */
+export function previousFinancialYear(settings: FinancialYearSettings, now: number = Date.now()): FinancialYear | null {
+  const current = currentFinancialYear(settings, now);
+  if (settings.accountsStart && current.start <= settings.accountsStart) return null;
+  return yearEndingOn(addDays(current.start, -1), settings.accountsStart);
 }

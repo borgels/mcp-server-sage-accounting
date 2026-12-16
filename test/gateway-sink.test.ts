@@ -57,7 +57,7 @@ async function outputs(apiKey: string): Promise<{ refused?: string; outputs: unk
   }
   const results = [
     await gw.callTool('get_contact', { contactId: iid('i1') }, { caller: 'person-1', requestId: 'r1' }),
-    await gw.callTool('create_contact', { name: 'n' }, { caller: 'person-1', requestId: 'r2' }),
+    await gw.callTool('create_customer', { name: 'n' }, { caller: 'person-1', requestId: 'r2' }),
     await gw.callTool('get_contact', { contactId: iid('missing') }),
     await gw.callTool('no_such_tool', {}),
     await gw.callTool('get_contact', { unknown: 1 }),
@@ -133,7 +133,7 @@ describe('failure texts', () => {
       data: { failures: [{ message: 'Sage API request failed.' }], errors: [{ message: 'Sage API request failed.' }] },
     });
     // A change answers in its own form: nothing of the body but the fields it names.
-    expect(JSON.stringify(await gw.callTool('create_contact', { name: 'n' }))).not.toContain('Vendor');
+    expect(JSON.stringify(await gw.callTool('create_customer', { name: 'n' }))).not.toContain('Vendor');
   });
 });
 
@@ -175,7 +175,7 @@ describe('round 8', () => {
       const read = await gw.callTool('get_contact', { contactId: iid('x') });
       expect(JSON.stringify(read)).not.toContain('Vendor');
       expect(JSON.stringify(read.structuredContent)).toContain('"message":"Sage API request failed."');
-      expect(JSON.stringify(await gw.callTool('create_contact', { name: 'n' }))).not.toContain('Vendor');
+      expect(JSON.stringify(await gw.callTool('create_customer', { name: 'n' }))).not.toContain('Vendor');
     }
   });
 

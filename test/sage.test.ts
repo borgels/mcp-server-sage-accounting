@@ -2,8 +2,8 @@
 // years, the aggregates, and the checks the change tools make before anything is sent.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SageClient, writeBodyRefusal, BUSINESS_HEADER } from '../src/sage/client.js';
-import { currentFinancialYear, financialYearOf, previousFinancialYear, yearEndingOn } from '../src/sage/values.js';
-import { BASE, BUSINESS, CLIENT_ID, CLIENT_SECRET, DRAFT_ID, OPEN_ID, TOKEN_URL, accessTokenFor, h, rotatedFor, sageFixture, testGateway, texts } from './helpers.js';
+import { currentFinancialYear, financialYearOf, previousFinancialYear, today, yearEndingOn } from '../src/sage/values.js';
+import { BASE, BUSINESS, CLIENT_ID, CLIENT_SECRET, DRAFT_ID, OPEN_ID, TOKEN_URL, accessTokenFor, h, rotatedFor, sageFixture, testGateway, texts, withToken } from './helpers.js';
 
 const originalEnv = { ...process.env };
 beforeEach(() => {
@@ -19,7 +19,9 @@ const list = (items: unknown[]) => json({ $total: items.length, $page: 1, $next:
 
 type Seen = { method: string; path: string; query: URLSearchParams; headers: Record<string, string>; body?: unknown };
 
-/** A made-up refresh token for these tests. */
+/** Made-up tokens for these tests. */
+const KEPT = 'Kp4tLq3vN8wZ5rT2xW7m';
+const OLD = 'Od9kPk7mW2xR9vB4yQ3n';
 const REFRESH = 'Rf7qM2xK9vWb4TnL8yCd';
 
 /** A gateway whose upstream answers through `route` (falling back to the shared fixture) and records every request. */
@@ -115,7 +117,7 @@ describe('OAuth and the business', () => {
       if (request.method === 'POST' && request.path === '/contacts' && count++ === 0) return json({}, 503);
       return undefined;
     });
-    const result = await gw.callTool('create_contact', { name: 'Pembury Garden Rooms Ltd' });
+    const result = await gw.callTool('create_customer', { name: 'Pembury Garden Rooms Ltd' });
     expect(result.isError).toBeUndefined();
     const ids = writes().map(r => (r.body as { contact: { idempotency_id: string } }).contact.idempotency_id);
     expect(ids).toHaveLength(2);
@@ -157,7 +159,7 @@ describe('the write allowlist', () => {
     await expect(client.put('/financial_settings', { financial_settings: {} })).rejects.toThrow();
     await expect(client.post('/bank_accounts', { bank_account: {} })).rejects.toThrow();
     await expect(client.delete(`/contacts/${h(1)}`)).rejects.toThrow();
-    await expect(client.delete(`/purchase_invoices/${h(1)}`)).rejects.toThrow();
+    await expect(client.delete(`/purchase_credit_notes/${h(1)}`)).rejects.toThrow();
     await expect(client.get('/contacts/../businesses')).rejects.toThrow();
     // A DELETE with a void_reason would void an issued invoice: delete() takes no query at all.
     expect(client.delete.length).toBe(1);
@@ -188,24 +190,49 @@ describe('deleting drafts', () => {
 });
 
 describe('financial years', () => {
+  const year = (start: string, end: string, fromAccountsStart = false) => ({ start, end, fromAccountsStart });
+  const at = (day: string) => Date.parse(`${day}T12:00:00Z`);
+
   it('runs twelve months back from the year end, not the calendar year', () => {
-    expect(yearEndingOn('2027-03-31', null)).toEqual({ start: '2026-04-01', end: '2027-03-31' });
-    expect(currentFinancialYear({ yearEnd: '2026-12-31', accountsStart: null })).toEqual({ start: '2026-01-01', end: '2026-12-31' });
-    expect(previousFinancialYear({ yearEnd: '2027-03-31', accountsStart: null })).toEqual({ start: '2025-04-01', end: '2026-03-31' });
+    expect(yearEndingOn('2027-03-31', null)).toEqual(year('2026-04-01', '2027-03-31'));
+    expect(currentFinancialYear({ yearEnd: '2026-12-31', accountsStart: null }, at('2026-06-01'))).toEqual(year('2026-01-01', '2026-12-31'));
+    expect(previousFinancialYear({ yearEnd: '2027-03-31', accountsStart: null }, at('2026-06-01'))).toEqual(year('2025-04-01', '2026-03-31'));
   });
 
-  it('lets a first year run up to 18 months, and starts a short first year at the accounts start', () => {
-    expect(yearEndingOn('2027-03-31', '2025-10-01')).toEqual({ start: '2025-10-01', end: '2027-03-31' });
-    expect(yearEndingOn('2027-03-31', '2026-09-01')).toEqual({ start: '2026-09-01', end: '2027-03-31' });
+  it('takes the year that holds today, also when Sage’s year end is already past', () => {
+    expect(currentFinancialYear({ yearEnd: '2026-03-31', accountsStart: null }, at('2026-06-01'))).toEqual(year('2026-04-01', '2027-03-31'));
+  });
+
+  it('keeps a year end on the last day of February on the last day', () => {
+    expect(yearEndingOn('2028-02-29', null)).toEqual(year('2027-03-01', '2028-02-29'));
+    expect(financialYearOf('2028-06-01', { yearEnd: '2027-02-28', accountsStart: null })).toEqual(year('2028-03-01', '2029-02-28'));
+    expect(financialYearOf('2027-06-01', { yearEnd: '2027-02-28', accountsStart: null })).toEqual(year('2027-03-01', '2028-02-29'));
+  });
+
+  it('lets a first year run up to 18 months, says so, and starts a short first year at the accounts start', () => {
+    expect(yearEndingOn('2027-03-31', '2025-10-01')).toEqual(year('2025-10-01', '2027-03-31', true));
+    expect(yearEndingOn('2027-03-31', '2026-09-01')).toEqual(year('2026-09-01', '2027-03-31', true));
+    expect(yearEndingOn('2027-03-31', '2026-04-01')).toEqual(year('2026-04-01', '2027-03-31'));
     // More than 18 months before the end: an ordinary year, the one before holds the start.
-    expect(yearEndingOn('2027-03-31', '2025-09-30')).toEqual({ start: '2026-04-01', end: '2027-03-31' });
+    expect(yearEndingOn('2027-03-31', '2025-09-30')).toEqual(year('2026-04-01', '2027-03-31'));
+  });
+
+  it('has no previous year when the accounts start in the current one', () => {
+    expect(previousFinancialYear({ yearEnd: '2027-03-31', accountsStart: '2025-10-01' }, at('2026-06-01'))).toBeNull();
+    expect(previousFinancialYear({ yearEnd: '2027-03-31', accountsStart: '2025-09-01' }, at('2026-06-01'))).toEqual(year('2025-09-01', '2026-03-31', true));
   });
 
   it('finds the year of a day, before and after the current one', () => {
     const settings = { yearEnd: '2027-03-31', accountsStart: '2020-04-01' };
-    expect(financialYearOf('2025-06-15', settings)).toEqual({ start: '2025-04-01', end: '2026-03-31' });
-    expect(financialYearOf('2027-05-01', settings)).toEqual({ start: '2027-04-01', end: '2028-03-31' });
+    expect(financialYearOf('2025-06-15', settings)).toEqual(year('2025-04-01', '2026-03-31'));
+    expect(financialYearOf('2027-05-01', settings)).toEqual(year('2027-04-01', '2028-03-31'));
     expect(financialYearOf('2019-01-01', settings)).toBeUndefined();
+  });
+
+  it('counts today on London time', () => {
+    // 23:30 UTC on 30 June is 00:30 on 1 July in London (summer time).
+    expect(today(Date.parse('2026-06-30T23:30:00Z'))).toBe('2026-07-01');
+    expect(today(Date.parse('2026-12-31T23:30:00Z'))).toBe('2026-12-31');
   });
 
   it('uses the financial year for the trial balance when only toDate is given', async () => {
@@ -222,7 +249,7 @@ describe('financial years', () => {
 
 describe('aggregates', () => {
   const contactA = { id: h('ca'), displayed_as: 'Harwick Joinery Ltd' };
-  const contactB = { id: h('cb'), displayed_as: 'Ashby Timber Supplies' };
+  const contactB = { id: h('cb'), displayed_as: 'Quillfield Timber Merchants' };
   const invoice = (n: number, contact: unknown, due: string, outstanding: string) => ({
     id: h(n),
     displayed_as: `SI-${n}`,
@@ -357,5 +384,220 @@ describe('the catalog', () => {
     for (const absent of ['void_sales_invoice', 'create_ledger_account', 'update_financial_settings', 'create_bank_account', 'delete_contact']) {
       expect(names).not.toContain(absent);
     }
+  });
+});
+
+describe('review fixes', () => {
+  it('fails the call and sends nothing when the host cannot keep the new refresh token', async () => {
+    const api: string[] = [];
+    const gw = testGateway({
+      apiKey: REFRESH,
+      fetchImpl: async (input: unknown) => {
+        api.push(String(input));
+        return json({ id: h(1) });
+      },
+      onRefreshToken: async () => {
+        throw new Error('store is down');
+      },
+    });
+    const result = await gw.callTool('get_contact', { contactId: h(1) });
+    expect(result.isError).toBe(true);
+    expect(texts(result)[0]).toContain('could not be kept');
+    expect(api).toEqual([]);
+  });
+
+  it('takes an access token from the host and hands each new one back', async () => {
+    const tokens: Array<{ token: string; expiresAt: number }> = [];
+    const seen: string[] = [];
+    const fetchImpl = async (input: unknown, init?: RequestInit) => {
+      if (String(input) === TOKEN_URL) throw new Error('no renewal expected');
+      seen.push((init?.headers as Record<string, string>).Authorization!);
+      return json({ id: h(1) });
+    };
+    const kept = new SageClient({
+      clientId: CLIENT_ID,
+      clientSecret: CLIENT_SECRET,
+      refreshToken: REFRESH,
+      businessId: BUSINESS,
+      accessToken: KEPT,
+      accessTokenExpiresAt: Date.now() + 240_000,
+      fetchImpl: fetchImpl as typeof fetch,
+      credentialEnv: {},
+    });
+    await kept.get(`/contacts/${h(1)}`);
+    expect(seen).toEqual([`Bearer ${KEPT}`]);
+
+    const renewing = new SageClient({
+      clientId: CLIENT_ID,
+      clientSecret: CLIENT_SECRET,
+      refreshToken: REFRESH,
+      businessId: BUSINESS,
+      accessToken: OLD,
+      accessTokenExpiresAt: Date.now() - 1,
+      onAccessToken: (token, expiresAt) => void tokens.push({ token, expiresAt }),
+      fetchImpl: withToken(async () => json({ id: h(1) })),
+      credentialEnv: {},
+    });
+    await renewing.get(`/contacts/${h(1)}`);
+    expect(tokens).toHaveLength(1);
+    expect(tokens[0]!.token).toBe(accessTokenFor(REFRESH));
+    expect(tokens[0]!.expiresAt).toBeGreaterThan(Date.now());
+  });
+
+  it('sends a create again after a timeout with the same idempotency id, and says it may have been done when it gives up', async () => {
+    const timeout = () => Object.assign(new Error('The operation timed out.'), { name: 'TimeoutError' });
+    const { gw, writes } = sage(request => {
+      if (request.method === 'POST' && request.path === '/journals') throw timeout();
+      return undefined;
+    });
+    const lines = [{ ledgerAccount: '8030', debit: 250 }, { ledgerAccount: '0031', credit: 250 }] as never;
+    const first = await gw.callTool('create_journal', { reference: 'ADJ-1', lines });
+    expect(first.isError).toBe(true);
+    const text = texts(first)[0]!;
+    expect(text).toContain('may have been carried out');
+    const ids = writes().map(r => (r.body as { journal: { idempotency_id: string } }).journal.idempotency_id);
+    expect(ids).toHaveLength(3);
+    expect(new Set(ids).size).toBe(1);
+    const retryKey = /retryKey "([0-9a-f]{32})"/.exec(text)?.[1];
+    expect(retryKey).toBeDefined();
+
+    // The same call repeated with the retry key sends the same id: Sage carries it out at most once.
+    const again = sage();
+    const repeated = await again.gw.callTool('create_journal', { reference: 'ADJ-1', lines, retryKey: retryKey! });
+    expect(repeated.isError, texts(repeated)[0]).toBeUndefined();
+    expect((again.writes()[0]!.body as { journal: { idempotency_id: string } }).journal.idempotency_id).toBe(ids[0]);
+    // A new call without the key gets a new id.
+    const fresh = sage();
+    await fresh.gw.callTool('create_journal', { reference: 'ADJ-2', lines });
+    expect((fresh.writes()[0]!.body as { journal: { idempotency_id: string } }).journal.idempotency_id).not.toBe(ids[0]);
+  });
+
+  it('says a change without an idempotency id may have been done after a 503, without a retry key', async () => {
+    const { gw, writes } = sage(request => (request.method === 'PUT' ? json({}, 503) : undefined));
+    const result = await gw.callTool('update_sales_invoice', { invoiceId: OPEN_ID, dueDate: '2027-01-31' });
+    expect(result.isError).toBe(true);
+    expect(texts(result)[0]).toContain('may have been carried out');
+    expect(texts(result)[0]).not.toContain('retryKey');
+    expect(result.failure?.httpStatus).toBe(503);
+    expect(writes()).toHaveLength(1);
+  });
+
+  it('turns a quote into a draft invoice by default, with its notes, and only from pending or accepted', async () => {
+    const quote = (status: string) => ({
+      id: h('q1'),
+      status: { id: status },
+      contact: { id: h(1) },
+      notes: 'Fitted in January',
+      currency: { id: 'GBP' },
+      quote_lines: [{ description: 'Work', quantity: 1, unit_price: 100, ledger_account: { id: h(40) }, net_amount: 100, tax_amount: 0, total_amount: 100 }],
+    });
+    for (const status of ['DRAFT', 'INVOICED', 'DECLINED', 'EXPIRED']) {
+      const { gw, writes } = sage(request => (request.path === `/sales_quotes/${h('q1')}` ? json(quote(status)) : undefined));
+      expect((await gw.callTool('convert_quote_to_invoice', { quoteId: h('q1') })).isError, status).toBe(true);
+      expect(writes()).toEqual([]);
+    }
+    const { gw, writes } = sage(request => (request.path === `/sales_quotes/${h('q1')}` ? json(quote('ACCEPTED')) : undefined));
+    const result = await gw.callTool('convert_quote_to_invoice', { quoteId: h('q1') });
+    expect(result.isError, texts(result)[0]).toBeUndefined();
+    expect(writes()[0]!.query.toString()).toBe('');
+    expect((writes()[0]!.body as { sales_invoice: Record<string, unknown> }).sales_invoice).toMatchObject({
+      status_id: 'DRAFT',
+      original_quote_estimate_id: h('q1'),
+      notes: 'Fitted in January',
+      currency_id: 'GBP',
+    });
+  });
+
+  it('does not enter a supplier’s invoice twice', async () => {
+    const { gw, writes } = sage(request =>
+      request.path === '/purchase_invoices' && request.method === 'GET' ? list([{ id: h('p9'), vendor_reference: 'inv-4471', status: { id: 'UNPAID' } }]) : undefined,
+    );
+    const result = await gw.callTool('create_purchase_invoice', {
+      contactId: h(3),
+      vendorReference: 'INV-4471',
+      lines: [{ description: 'Oak boards', unitPrice: 620, ledgerAccount: '5000' }],
+    });
+    expect(result.isError).toBe(true);
+    expect(texts(result)[0]).toContain('already has a purchase invoice');
+    expect(writes()).toEqual([]);
+  });
+
+  it('takes the tax rate Sage fixes for the ledger account, before the standard rate', async () => {
+    const { gw, writes } = sage(request => {
+      if (request.path.startsWith('/ledger_accounts/')) return json({ id: h(47100), tax_rate: { id: 'GB_EXEMPT' }, fixed_tax_rate: true });
+      if (request.path === '/tax_rates/GB_EXEMPT') return json({ id: 'GB_EXEMPT', percentage: '0.0' });
+      return undefined;
+    });
+    const result = await gw.callTool('create_purchase_invoice', { contactId: h(3), lines: [{ description: 'Rent, December', unitPrice: 1200, ledgerAccount: '7100' }] });
+    expect(result.isError, texts(result)[0]).toBeUndefined();
+    const line = (writes()[0]!.body as { purchase_invoice: { invoice_lines: Array<Record<string, unknown>> } }).purchase_invoice.invoice_lines[0]!;
+    expect(line).toMatchObject({ tax_rate_id: 'GB_EXEMPT', tax_amount: 0 });
+  });
+
+  it('guesses no rate when it cannot read whether the business is VAT registered', async () => {
+    const { gw, writes } = sage(request => {
+      if (request.path === '/financial_settings') return json([{ $dataCode: 'AuthorizationFailure' }], 403);
+      if (request.path.startsWith('/ledger_accounts/')) return json({ id: h(44000) });
+      return undefined;
+    });
+    const refused = await gw.callTool('create_sales_invoice', { contactId: h(1), lines: [{ description: 'Work', unitPrice: 10, ledgerAccount: '4000' }] });
+    expect(texts(refused)[0]).toContain('no tax rate');
+    expect(writes()).toEqual([]);
+    const given = await gw.callTool('create_sales_invoice', { contactId: h(1), lines: [{ description: 'Work', unitPrice: 10, ledgerAccount: '4000', taxRate: 'GB_STANDARD' }] });
+    expect(given.isError, texts(given)[0]).toBeUndefined();
+  });
+
+  it('works for a user who may not read the settings', async () => {
+    const { gw } = sage(request => {
+      if (request.path === '/financial_settings') return json([{ $dataCode: 'AuthorizationFailure' }], 403);
+      if (request.path === '/sales_invoices') return list([]);
+      return undefined;
+    });
+    const connection = (await gw.callTool('check_connection', {})).structuredContent as { connected: boolean; settingsReadable: boolean };
+    expect(connection).toMatchObject({ connected: true, settingsReadable: false });
+    const balances = await gw.callTool('customer_balances', {});
+    expect(balances.isError, texts(balances)[0]).toBeUndefined();
+    expect((balances.structuredContent as { currency: string | null }).currency).toBeNull();
+    const trial = await gw.callTool('get_trial_balance', {});
+    expect(texts(trial)[0]).toContain('Give fromDate and toDate');
+    expect((await gw.callTool('get_trial_balance', { fromDate: '2026-01-01', toDate: '2026-03-31' })).isError).toBeUndefined();
+  });
+
+  it('counts disputed purchase invoices as owed', async () => {
+    const { gw, seen } = sage(request => {
+      if (request.path === '/purchase_invoices' && request.query.get('status_id') === 'DISPUTED') {
+        return list([{ id: h('d9'), contact: { id: h(3), displayed_as: 'Quillfield Timber Merchants' }, due_date: '2026-12-01', status: { id: 'DISPUTED' }, outstanding_amount: '75.00', base_currency_outstanding_amount: '75.00' }]);
+      }
+      if (request.path.startsWith('/purchase_')) return list([]);
+      return undefined;
+    });
+    const result = await gw.callTool('supplier_balances', { asOf: '2026-12-16' });
+    expect((result.structuredContent as { totals: { outstanding: string } }).totals.outstanding).toBe('75.00');
+    expect(seen.some(r => r.path === '/purchase_invoices' && r.query.get('status_id') === 'DISPUTED')).toBe(true);
+  });
+
+  it('changes only customers with the customer tool, and suppliers with the supplier tool', async () => {
+    const { gw, writes } = sage();
+    expect((await gw.callTool('update_customer', { contactId: h(3), fields: { creditDays: 14 } })).isError).toBe(true);
+    expect((await gw.callTool('update_supplier', { contactId: h(1), fields: { creditDays: 14 } })).isError).toBe(true);
+    expect(writes()).toEqual([]);
+    const created = await gw.callTool('create_supplier', { name: 'Quillfield Timber Merchants' });
+    expect(created.isError, texts(created)[0]).toBeUndefined();
+    expect((writes()[0]!.body as { contact: { contact_type_ids: string[] } }).contact.contact_type_ids).toEqual(['VENDOR']);
+  });
+
+  it('gives VAT drafts to a user who may not read the returns, and says what is not shown', async () => {
+    const { gw } = sage(request => {
+      if (request.path === '/tax_returns') return json([{ $dataCode: 'AuthorizationFailure' }], 403);
+      if (request.path === '/draft_tax_returns') return list([{ id: h('t1'), period_start_date: '2026-07-01', period_end_date: '2026-09-30', total_amount: 1840.5, status: { id: 'DRAFT' } }]);
+      return undefined;
+    });
+    const result = await gw.callTool('list_vat_returns', {});
+    expect(result.isError, texts(result)[0]).toBeUndefined();
+    expect(result.structuredContent).toMatchObject({
+      count: 1,
+      notShown: ['returns'],
+      returns: [{ kind: 'draft', periodStart: '2026-07-01', periodEnd: '2026-09-30', total: '1840.50' }],
+    });
   });
 });

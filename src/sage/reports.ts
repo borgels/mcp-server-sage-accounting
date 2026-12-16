@@ -6,6 +6,7 @@ import {
   artefact,
   artefactShape,
   businessSettings,
+  businessSettingsOrNull,
   financialYearShape,
   ledgerAccount,
   listAll,
@@ -32,6 +33,9 @@ import {
 
 /** Open statuses of an invoice or credit note: something is still to be paid or allocated. */
 const OPEN_STATUSES = ['UNPAID', 'PART_PAID'] as const;
+/** A purchase invoice the business disputes is still owed until it is settled or credited. */
+const OPEN_PURCHASE_STATUSES = [...OPEN_STATUSES, 'DISPUTED'] as const;
+const openStatusesOf = (path: string): readonly string[] => (path.startsWith('/purchase_') ? OPEN_PURCHASE_STATUSES : OPEN_STATUSES);
 
 /** The open documents of a kind, every page, each status asked for separately. */
 async function openDocuments(
@@ -41,7 +45,7 @@ async function openDocuments(
 ): Promise<{ items: Record<string, unknown>[]; complete: boolean }> {
   const items: Record<string, unknown>[] = [];
   let complete = true;
-  for (const status of OPEN_STATUSES) {
+  for (const status of openStatusesOf(path)) {
     const part = await listAll(client, path, { status_id: status, contact_id: contactId, attributes: ARTEFACT_ATTRIBUTES });
     items.push(...part.items);
     complete &&= part.complete;
@@ -89,7 +93,7 @@ const partyBalanceShape = z.object({
 
 export const balancesOutputShape = {
   asOf: z.string(),
-  currency: z.string().describe('The base currency of the business; documents in another currency are counted by their base-currency amount.'),
+  currency: z.string().nullable().describe('The base currency of the business (null when the user may not read its settings); documents in another currency are counted by their base-currency amount.'),
   minDaysOverdue: z.number().int(),
   totals: z.object({ outstanding: z.string(), overdue: z.string(), overdueBeyond: z.string(), buckets: bucketsShape }),
   contacts: z.array(partyBalanceShape).describe('Largest outstanding first. With minDaysOverdue above 0, only contacts with something that far overdue.'),
@@ -108,7 +112,7 @@ export async function partyBalances(
 ) {
   const asOf = input.asOf ?? today();
   const minDays = input.minDaysOverdue ?? 0;
-  const settings = await businessSettings(client);
+  const settings = await businessSettingsOrNull(client);
   const invoices = await openDocuments(client, side === 'sales' ? '/sales_invoices' : '/purchase_invoices', input.contactId);
   const credits = await openDocuments(client, side === 'sales' ? '/sales_credit_notes' : '/purchase_credit_notes', input.contactId);
 
@@ -179,7 +183,7 @@ export async function partyBalances(
   const limit = input.limit ?? 100;
   return {
     asOf,
-    currency: settings.currency,
+    currency: settings?.currency ?? null,
     minDaysOverdue: minDays,
     totals: {
       outstanding: fromMinor(totals.outstanding),
@@ -264,7 +268,7 @@ export async function listInvoices(
     attributes: ARTEFACT_ATTRIBUTES,
   };
   const openOnly = input.openOnly || input.overdueOnly || input.dueFrom !== undefined || input.dueTo !== undefined;
-  const statuses: (string | undefined)[] = input.status ? [input.status] : openOnly ? [...OPEN_STATUSES] : [undefined];
+  const statuses: (string | undefined)[] = input.status ? [input.status] : openOnly ? [...openStatusesOf(path)] : [undefined];
   const raw: Record<string, unknown>[] = [];
   let complete = true;
   for (const status of statuses) {
@@ -308,16 +312,22 @@ function sumsPerCurrency(documents: Artefact[]) {
  * current financial year. A `toDate` alone runs from the start of the financial year that holds it. Never the
  * calendar year.
  */
+export const SETTINGS_NOT_READABLE =
+  'The signed-in user may not read the business’s financial settings in Sage (the Settings area), so its financial year is not known. Give fromDate and toDate.';
+
 export function periodOf(
-  settings: BusinessSettings,
+  settings: BusinessSettings | null,
   input: { fromDate?: string; toDate?: string; financialYear?: 'current' | 'previous' },
 ): { from: string; to: string; financialYear: FinancialYear | null } {
+  if (input.fromDate && input.toDate) {
+    if (input.fromDate > input.toDate) throw new Error('fromDate is after toDate.');
+    return { from: input.fromDate, to: input.toDate, financialYear: settings ? (financialYearOf(input.toDate, settings) ?? null) : null };
+  }
+  if (!settings) throw new Error(SETTINGS_NOT_READABLE);
   if (input.financialYear === 'previous' && !input.fromDate && !input.toDate) {
     const year = previousFinancialYear(settings);
+    if (!year) throw new Error('The business has no earlier financial year in Sage: its accounts start in the current one.');
     return { from: year.start, to: year.end, financialYear: year };
-  }
-  if (input.fromDate && input.toDate) {
-    return { from: input.fromDate, to: input.toDate, financialYear: financialYearOf(input.toDate, settings) ?? null };
   }
   if (input.toDate) {
     const year = financialYearOf(input.toDate, settings);
@@ -338,7 +348,7 @@ export const trialBalanceOutputShape = {
   from: z.string(),
   to: z.string(),
   financialYear: financialYearShape.nullable().describe('The financial year the period ends in, from the business’s own financial settings.'),
-  currency: z.string(),
+  currency: z.string().nullable().describe('The base currency; null when the user may not read the business’s settings in Sage.'),
   accounts: z.array(
     z.object({
       id: z.string(),
@@ -355,7 +365,7 @@ export const trialBalanceOutputShape = {
 
 /** Sage's trial balance for a period (GET /trial_balance), in the fixed form, with totals. */
 export async function trialBalance(client: UpstreamClient, input: { fromDate?: string; toDate?: string; financialYear?: 'current' | 'previous'; hideZero?: boolean }) {
-  const settings = await businessSettings(client);
+  const settings = await businessSettingsOrNull(client);
   const period = periodOf(settings, input);
   const answer = await client.get<Record<string, unknown>>('/trial_balance', { from_date: period.from, to_date: period.to });
   const rows = Array.isArray(answer?.ledger_accounts) ? (answer.ledger_accounts as Record<string, unknown>[]) : [];
@@ -395,7 +405,7 @@ export async function trialBalance(client: UpstreamClient, input: { fromDate?: s
     from: period.from,
     to: period.to,
     financialYear: period.financialYear,
-    currency: settings.currency,
+    currency: settings?.currency ?? null,
     accounts,
     totals: {
       opening: { debit: fromMinor(sum.od), credit: fromMinor(sum.oc) },
@@ -425,7 +435,7 @@ export const ledgerEntriesOutputShape = {
   from: z.string(),
   to: z.string(),
   financialYear: financialYearShape.nullable(),
-  currency: z.string(),
+  currency: z.string().nullable().describe('The base currency; null when the user may not read the business’s settings in Sage.'),
   ledgerAccount: z.object({ id: z.string(), code: z.string().nullable(), name: z.string().nullable() }).nullable(),
   entries: z.array(entryShape),
   count: z.number().int().describe('Entries in this answer.'),
@@ -456,7 +466,7 @@ export async function ledgerEntries(
   client: UpstreamClient,
   input: { ledgerAccount?: string; fromDate?: string; toDate?: string; financialYear?: 'current' | 'previous'; minAmount?: string; limit?: number },
 ) {
-  const settings = await businessSettings(client);
+  const settings = await businessSettingsOrNull(client);
   const period = periodOf(settings, input);
   let account: { id: string; code: string | null; name: string | null } | null = null;
   let accountId: string | undefined;
@@ -489,7 +499,7 @@ export async function ledgerEntries(
     from: period.from,
     to: period.to,
     financialYear: period.financialYear,
-    currency: settings.currency,
+    currency: settings?.currency ?? null,
     ledgerAccount: account,
     entries: shown,
     count: shown.length,
@@ -526,7 +536,7 @@ export async function bankAccounts(client: UpstreamClient, input: { includeInact
     filter_inactive_bank_accounts: input.includeInactive ? undefined : true,
   }, 5);
   // An account in the base currency has no currency of its own in Sage's answer.
-  const base = (await businessSettings(client)).currency;
+  const base = (await businessSettingsOrNull(client))?.currency ?? null;
   const accounts = items.map(raw => ({
     id: String(raw.id ?? ''),
     name: text(raw.displayed_as),
@@ -579,8 +589,7 @@ export const unreconciledOutputShape = {
  * are not shown.
  */
 export async function unreconciled(client: UpstreamClient, input: { bankAccountId?: string; limit?: number }) {
-  const settings = await businessSettings(client);
-  const year = currentFinancialYear(settings);
+  const settings = await businessSettingsOrNull(client);
   const { accounts } = await bankAccounts(client, {});
   const chosen = input.bankAccountId ? accounts.filter(account => account.id === input.bankAccountId) : accounts;
   if (input.bankAccountId && chosen.length === 0) throw new Error('No active bank account with that id in this business.');
@@ -600,7 +609,8 @@ export async function unreconciled(client: UpstreamClient, input: { bankAccountI
       }))
       .filter(rec => rec.statementDate !== null)
       .sort((a, b) => String(b.statementDate).localeCompare(String(a.statementDate)))[0];
-    const since = last?.statementDate ? addDays(last.statementDate, 1) : year.start;
+    if (!last?.statementDate && !settings) throw new Error(SETTINGS_NOT_READABLE.replace(' Give fromDate and toDate.', ''));
+    const since = last?.statementDate ? addDays(last.statementDate, 1) : currentFinancialYear(settings as BusinessSettings).start;
     let entries: ReturnType<typeof entry>[] = [];
     let complete = true;
     if (account.ledgerAccount) {

@@ -97,7 +97,7 @@ describe('the key never leaves an instance', () => {
     for (const name of ['echo', 'error', 'unauthorised', 'big-error', 'big', 'redirect', 'network', 'missing']) {
       results.push(await gw.callTool('get_contact', { contactId: iid(name) }, { caller: `caller ${KEY}`, requestId: FRAGMENT }));
     }
-    results.push(await gw.callTool('create_contact', { name: KEY }));
+    results.push(await gw.callTool('create_customer', { name: KEY }));
     results.push(await gw.callTool(`get_item ${KEY}`, {}), await gw.callTool('get_contact', { contactId: iid('x'), [KEY]: FRAGMENT }));
 
     expect(results[0]?.isError).toBeUndefined();
@@ -122,7 +122,7 @@ describe('the key never leaves an instance', () => {
       try {
         // Without a host policy the environment applies: the bad value fails at creation or at the call.
         const gw = testGateway({ apiKey: KEY, baseUrl: BASE, fetchImpl: upstream });
-        answers.push(await gw.callTool('create_contact', { name: 'x' }));
+        answers.push(await gw.callTool('create_customer', { name: 'x' }));
       } catch (error) {
         answers.push((error as Error).message);
       }

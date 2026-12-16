@@ -132,7 +132,7 @@ describe('round 5 of the threat model, through callTool', () => {
       metadata: { status: 401, error: 'Sage API request failed with HTTP 401' },
       failures: [{ message: 'Sage API request failed.' }],
     });
-    const created = await gw.callTool('create_contact', { name: 'n' });
+    const created = await gw.callTool('create_customer', { name: 'n' });
     expect(created.isError, JSON.stringify(created.content)).toBeUndefined();
     expect(JSON.stringify(created)).not.toContain('Vendor');
   });

@@ -1,17 +1,10 @@
-import { randomUUID } from 'node:crypto';
 import { z } from 'zod/v4';
-import { ActAsRefusedError } from '../act-as.js';
-import { rowWrite, runBatch, type BatchOutcome } from '../batch.js';
-import { formatUnknownError } from '../errors.js';
 import type { UpstreamClient } from './client.js';
-import { redactInScope } from './policy.js';
+import { idempotencyId } from './retry-key.js';
 import { artefact, getRecord, listAll, resolveLedgerAccount, withoutBankDetails } from './resources.js';
 import { addDays, fromMinor, isSageId, link, text, toMinor, today } from './values.js';
 
-/** A fresh idempotency id: Sage answers a repeat of the same change (for 7 days) with the first result. */
-export function idempotencyId(): string {
-  return randomUUID().replace(/-/g, '');
-}
+export { idempotencyId } from './retry-key.js';
 
 // ---------------------------------------------------------------------------
 // Input pieces shared by the tool table
@@ -57,13 +50,28 @@ interface LineDefaults {
  * The business's own defaults for lines: the default sales or purchase ledger account (business_settings) and whether
  * it is registered for VAT (financial_settings.tax_scheme). A business that is not registered takes no tax on lines.
  */
-async function businessLineDefaults(client: UpstreamClient, side: 'sales' | 'purchase'): Promise<{ ledgerAccountId?: string; vatRegistered: boolean }> {
+async function businessLineDefaults(
+  client: UpstreamClient,
+  side: 'sales' | 'purchase',
+): Promise<{ ledgerAccountId?: string; vatRegistered: boolean | 'unknown' }> {
   const settings = await client.get<Record<string, unknown>>('/business_settings').catch(() => null);
   const defaults = (settings?.default_ledger_accounts ?? {}) as Record<string, unknown>;
   const ledgerAccountId = link(side === 'sales' ? defaults.sales_ledger_account : defaults.purchase_ledger_account)?.id;
+  // A user without access to Settings in Sage cannot read financial_settings: then it is not known whether the
+  // business is VAT registered, and no rate is guessed.
   const financial = await client.get<Record<string, unknown>>('/financial_settings').catch(() => null);
   const scheme = link(financial?.tax_scheme)?.id;
-  return { ledgerAccountId, vatRegistered: scheme !== 'NOT_REGISTERED' };
+  return { ledgerAccountId, vatRegistered: scheme === undefined ? 'unknown' : scheme !== 'NOT_REGISTERED' };
+}
+
+/** A ledger account's own tax rate, and whether Sage fixes that rate for the account. */
+async function accountTaxRate(client: UpstreamClient, id: string, cache: Map<string, { rate?: string; fixed: boolean }>) {
+  const known = cache.get(id);
+  if (known) return known;
+  const raw = await getRecord(client, 'ledger_accounts', id, { attributes: 'tax_rate,fixed_tax_rate' }).catch(() => null);
+  const value = { rate: link(raw?.tax_rate)?.id, fixed: raw?.fixed_tax_rate === true };
+  cache.set(id, value);
+  return value;
 }
 
 /** The tax rate's percentage, read once per call. */
@@ -97,6 +105,7 @@ async function buildLines(
 ): Promise<{ lines: Record<string, unknown>[]; net: number; tax: number }> {
   const accounts = new Map<string, string>();
   const rates = new Map<string, number>();
+  const accountRates = new Map<string, { rate?: string; fixed: boolean }>();
   let standard: string | undefined | null = null;
   const business = await businessLineDefaults(client, side);
   const out: Record<string, unknown>[] = [];
@@ -106,23 +115,30 @@ async function buildLines(
     let ledgerAccountId = line.ledgerAccount ? await resolveLedgerAccount(client, line.ledgerAccount, accounts) : undefined;
     let taxRateId = line.taxRate;
     const itemId = line.productId ?? line.serviceId;
-    if (itemId && (!ledgerAccountId || !taxRateId)) {
+    let itemRate: string | undefined;
+    if (itemId) {
       const item = await getRecord(client, line.productId ? 'products' : 'services', itemId);
       ledgerAccountId ??= link(side === 'sales' ? item.sales_ledger_account : item.purchase_ledger_account)?.id;
-      taxRateId ??= link(side === 'sales' ? item.sales_tax_rate : item.purchase_tax_rate)?.id;
+      itemRate = link(side === 'sales' ? item.sales_tax_rate : item.purchase_tax_rate)?.id;
     }
     ledgerAccountId ??= contactDefaults.ledgerAccountId ?? business.ledgerAccountId;
     if (!ledgerAccountId) {
       throw new Error(`lines[${index}]: no ledger account. Give ledgerAccount (an id or a nominal code; list_ledger_accounts). Nothing was sent.`);
     }
-    // A business that is not registered for VAT takes no tax: no rate is sent unless one was given.
-    if (business.vatRegistered) {
-      taxRateId ??= contactDefaults.taxRateId;
-      if (!taxRateId) {
+    // A business that is not registered for VAT takes no tax: no rate is sent unless one was given. Otherwise the
+    // rate is the given one, else the account's when Sage fixes it for the account (rent, insurance, wages), else the
+    // product's or service's, else the contact's, else the account's own default, else the standard rate.
+    if (business.vatRegistered !== false && !taxRateId) {
+      const account = await accountTaxRate(client, ledgerAccountId, accountRates);
+      taxRateId = (account.fixed ? account.rate : undefined) ?? itemRate ?? contactDefaults.taxRateId ?? account.rate;
+      if (!taxRateId && business.vatRegistered === true) {
         if (standard === null) standard = await standardTaxRate(client);
         taxRateId = standard;
       }
-      if (!taxRateId) throw new Error(`lines[${index}]: no tax rate. Give taxRate (list_tax_rates). Nothing was sent.`);
+      if (!taxRateId) {
+        const why = business.vatRegistered === 'unknown' ? ' (whether the business is VAT registered could not be read)' : '';
+        throw new Error(`lines[${index}]: no tax rate${why}. Give taxRate (list_tax_rates). Nothing was sent.`);
+      }
     }
     const percent = taxRateId ? await taxPercent(client, taxRateId, rates) : 0;
     const gross = Math.round(line.quantity * line.unitPrice * 100 * 10_000) / 10_000;
@@ -250,46 +266,24 @@ export async function createContact(
   return contactAnswer(answer);
 }
 
-export async function updateContact(client: UpstreamClient, input: { contactId: string; name?: string; fields?: ContactFields }) {
+export async function updateContact(
+  client: UpstreamClient,
+  input: { type: 'customer' | 'supplier'; contactId: string; name?: string; fields?: ContactFields },
+) {
   const body: Record<string, unknown> = { ...(input.name ? { name: input.name } : {}), ...contactBody(input.fields ?? {}) };
   if (Object.keys(body).length === 0) throw new Error('Nothing to change was given. Nothing was sent.');
+  // A customer tool changes customers only, a supplier tool suppliers only: read the contact's types first.
+  const current = await getRecord(client, 'contacts', input.contactId, { attributes: 'contact_types,main_contact_person' });
+  const types = Array.isArray(current.contact_types) ? (current.contact_types as unknown[]).map(type => link(type)?.id) : [];
+  if (!types.includes(input.type === 'customer' ? 'CUSTOMER' : 'VENDOR')) {
+    throw new Error(`That contact is not a ${input.type} in Sage. Nothing was sent.`);
+  }
   if (body.main_contact_person) {
     // The main contact person is changed through its own record: Sage keeps one per contact.
-    const current = await getRecord(client, 'contacts', input.contactId, { attributes: 'main_contact_person' });
     const personId = link(current.main_contact_person)?.id;
     if (personId) (body.main_contact_person as Record<string, unknown>).id = personId;
   }
   return contactAnswer(await client.put(`/contacts/${input.contactId}`, { contact: body }));
-}
-
-/** One row of create_contacts. */
-export const contactRow = z.strictObject({
-  name: plainText(200).describe('Name of the customer or supplier.'),
-  type: z.enum(['customer', 'supplier']).default('customer').describe('customer (default) or supplier.'),
-  ...contactFields,
-});
-
-const describeError = (error: unknown): string => redactInScope(formatUnknownError(error));
-const actAsRefused = (error: unknown): boolean => error instanceof ActAsRefusedError;
-
-/**
- * Up to 200 contacts, one POST each and one at a time: Sage asks not to create contacts in parallel (references are
- * numbered in sequence).
- */
-export async function createContacts(client: UpstreamClient, input: { items: Array<z.infer<typeof contactRow>> }): Promise<BatchOutcome> {
-  return runBatch(input.items, {
-    check: (item, index) => {
-      const same = input.items.findIndex(other => other.name.toLowerCase() === item.name.toLowerCase() && other.type === item.type);
-      if (same !== index) return 'the same name and type as an earlier row';
-      if (item.reference && input.items.findIndex(other => other.reference === item.reference) !== index) return 'the same reference as an earlier row';
-      return undefined;
-    },
-    sendOne: item => rowWrite(createContact(client, item)),
-    concurrency: 1,
-    describeError,
-    notSent: actAsRefused,
-    stopOn: actAsRefused,
-  });
 }
 
 // ---------------------------------------------------------------------------
@@ -323,7 +317,7 @@ export async function createQuote(
 
 export async function updateQuote(
   client: UpstreamClient,
-  input: { kind?: QuoteKind; quoteId: string; status?: 'DECLINED' | 'PENDING'; expiryDate?: string; reference?: string; notes?: string },
+  input: { kind?: QuoteKind; quoteId: string; status?: 'ACCEPTED' | 'DECLINED' | 'PENDING'; expiryDate?: string; reference?: string; notes?: string },
 ) {
   const kind = input.kind ?? 'quote';
   const body: Record<string, unknown> = {};
@@ -392,11 +386,15 @@ export async function convertQuoteToInvoice(
   input: { kind?: QuoteKind; quoteId: string; date?: string; dueDate?: string; draft?: boolean },
 ) {
   const kind = input.kind ?? 'quote';
-  const quote = await getRecord(client, quotePath(kind), input.quoteId, { attributes: 'contact,status,reference,notes,quote_lines,estimate_lines' });
+  const quote = await getRecord(client, quotePath(kind), input.quoteId, {
+    attributes: 'contact,status,reference,notes,currency,exchange_rate,quote_lines,estimate_lines',
+  });
   const status = link(quote?.status)?.id ?? null;
-  if (status === 'INVOICED' || status === 'DECLINED' || status === 'DRAFT') {
-    throw new Error(`Refused: the ${kind} has status ${status}; only a pending or accepted one becomes an invoice. Nothing was sent.`);
+  if (status !== 'PENDING' && status !== 'ACCEPTED') {
+    throw new Error(`Refused: the ${kind} has status ${status ?? 'unknown'}; only a pending or accepted one becomes an invoice. Nothing was sent.`);
   }
+  const currency = link(quote?.currency)?.id;
+  const draft = input.draft ?? true;
   const contactId = link(quote?.contact)?.id;
   const rawLines = (Array.isArray(quote?.quote_lines) ? quote.quote_lines : Array.isArray(quote?.estimate_lines) ? quote.estimate_lines : []) as Record<string, unknown>[];
   if (!contactId || rawLines.length === 0) throw new Error(`The ${kind} has no contact or no lines in Sage. Nothing was sent.`);
@@ -421,12 +419,15 @@ export async function convertQuoteToInvoice(
         date: input.date ?? today(),
         ...(input.dueDate ? { due_date: input.dueDate } : {}),
         ...(text(quote.reference) ? { reference: text(quote.reference) } : {}),
-        ...(input.draft ? { status_id: 'DRAFT' } : {}),
+        ...(text(quote.notes) ? { notes: text(quote.notes) } : {}),
+        ...(currency ? { currency_id: currency } : {}),
+        ...(currency && Number(quote.exchange_rate) > 0 ? { exchange_rate: Number(quote.exchange_rate) } : {}),
+        ...(draft ? { status_id: 'DRAFT' } : {}),
+        original_quote_estimate_id: input.quoteId,
         invoice_lines: lines,
         idempotency_id: idempotencyId(),
       },
     },
-    { original_quote_estimate_id: input.quoteId },
   );
   return changed(answer);
 }
@@ -491,9 +492,10 @@ export async function deleteDraftSalesCreditNote(client: UpstreamClient, input: 
 
 export async function createPurchaseInvoice(
   client: UpstreamClient,
-  input: { contactId: string; date?: string; dueDate?: string; vendorReference?: string; notes?: string; lines: LineInput[] },
+  input: { contactId: string; date?: string; dueDate?: string; vendorReference?: string; notes?: string; draft?: boolean; lines: LineInput[] },
 ) {
   const defaults = await contactFor(client, input.contactId, 'purchase');
+  if (input.vendorReference) await refuseDuplicatePurchase(client, input.contactId, input.vendorReference);
   const { lines } = await buildLines(client, 'purchase', input.lines, defaults);
   const day = input.date ?? today();
   const dueDate = input.dueDate ?? addDays(day, defaults.creditDays ?? 30);
@@ -504,11 +506,39 @@ export async function createPurchaseInvoice(
       due_date: dueDate,
       ...(input.vendorReference ? { vendor_reference: input.vendorReference } : {}),
       ...(input.notes ? { notes: input.notes } : {}),
+      ...(input.draft ? { status_id: 'DRAFT' } : {}),
       invoice_lines: lines,
       idempotency_id: idempotencyId(),
     },
   });
   return changed(answer);
+}
+
+/**
+ * A supplier's invoice is entered once: an invoice from the same supplier with the same reference (the supplier's
+ * invoice number) that is not void is reported instead of entering it again.
+ */
+async function refuseDuplicatePurchase(client: UpstreamClient, contactId: string, reference: string) {
+  const { items } = await listAll(client, '/purchase_invoices', { contact_id: contactId, search: reference, attributes: 'vendor_reference,status' }, 2);
+  const wanted = reference.trim().toLowerCase();
+  const same = items.find(
+    item => typeof item.vendor_reference === 'string' && item.vendor_reference.trim().toLowerCase() === wanted && link(item.status)?.id !== 'VOID',
+  );
+  if (same) {
+    throw new Error(
+      `Refused: this supplier already has a purchase invoice with the reference ${reference} in Sage (id ${String(same.id)}). It was not entered again. Nothing was sent.`,
+    );
+  }
+}
+
+export async function releasePurchaseInvoice(client: UpstreamClient, input: { invoiceId: string }) {
+  const status = await statusOf(client, 'purchase_invoices', input.invoiceId);
+  if (status !== 'DRAFT') throw new Error(`Refused: only a draft is released; this invoice has status ${status ?? 'unknown'}. Nothing was sent.`);
+  return changed(await client.post(`/purchase_invoices/${input.invoiceId}/release`));
+}
+
+export async function deleteDraftPurchaseInvoice(client: UpstreamClient, input: { invoiceId: string }) {
+  return deleteDraft(client, 'purchase_invoices', input.invoiceId, 'purchase invoice');
 }
 
 export async function createPurchaseCreditNote(
@@ -719,6 +749,7 @@ export async function attachFile(
       ...(input.description ? { description: input.description } : {}),
       attachment_context_type_id: ATTACHMENT_CONTEXTS[input.context],
       attachment_context_id: input.recordId,
+      // Sage takes no idempotency id on attachments (IdempotencyNotEnabled).
     },
   })) as Record<string, unknown> | null;
   return { id: String(answer?.id ?? ''), fileName: text(answer?.file_name) ?? input.fileName, size: bytes.length, context: input.context, recordId: input.recordId };

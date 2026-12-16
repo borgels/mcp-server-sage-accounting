@@ -61,7 +61,7 @@ describe('MCP tool surface', () => {
 
   it('refuses the write tool unless writes are enabled, without calling upstream', async () => {
     const { mcpClient, fetchImpl } = await connect();
-    const result = await mcpClient.callTool({ name: 'sage_create_contact', arguments: { name: 'New' } });
+    const result = await mcpClient.callTool({ name: 'sage_create_customer', arguments: { name: 'New' } });
     expect(result.isError).toBe(true);
     expect(texts(result).join(' ')).toContain('SAGE_ENABLE_WRITES');
     expect(fetchImpl).not.toHaveBeenCalled();
@@ -72,7 +72,7 @@ describe('MCP tool surface', () => {
     process.env.SAGE_AUDIT_LOG = join(dir, 'audit.jsonl');
     const { mcpClient, fetchImpl } = await connect({ [`POST ${BASE}/contacts`]: { status: 201, body: item } });
     const result = await mcpClient.callTool({
-      name: 'sage_create_contact',
+      name: 'sage_create_customer',
       arguments: { name: 'First item', notes: 'text' },
     });
     expect(result.isError).toBeFalsy();
@@ -105,7 +105,7 @@ describe('MCP tool surface', () => {
     const { mcpClient, fetchImpl } = await connect({ [`POST ${BASE}/contacts`]: { body: item } });
     // The log becomes unwritable after startup.
     process.env.SAGE_AUDIT_LOG = join(dir, 'missing-dir', 'audit.jsonl');
-    const result = await mcpClient.callTool({ name: 'sage_create_contact', arguments: { name: 'x' } });
+    const result = await mcpClient.callTool({ name: 'sage_create_customer', arguments: { name: 'x' } });
     expect(result.isError).toBe(true);
     expect(texts(result).join(' ')).toContain('Audit log is not writable');
     expect(fetchImpl).not.toHaveBeenCalled();
@@ -174,10 +174,14 @@ describe('gateway export', () => {
   it('exposes tools without the prefix and with valid JSON Schemas', () => {
     const levels = Object.fromEntries(sageGatewayTools.map(t => [t.name, [t.riskLevel, t.enabledByDefault]]));
     expect(levels.get_contact).toEqual(['read', true]);
-    expect(levels.create_contact).toEqual(['write', false]);
+    expect(levels.create_customer).toEqual(['write', false]);
+    expect(levels.create_supplier).toEqual(['write', false]);
+    // Choosing the business decides where later changes land.
+    expect(levels.select_business).toEqual(['write', false]);
     expect(levels.record_contact_payment).toEqual(['write', false]);
     // Only drafts are deleted, and those tools are the only destructive ones.
     expect(sageGatewayTools.filter(t => t.riskLevel === 'destructive').map(t => t.name).sort()).toEqual([
+      'delete_draft_purchase_invoice',
       'delete_draft_sales_credit_note',
       'delete_draft_sales_invoice',
       'delete_draft_sales_quote',
@@ -202,7 +206,7 @@ describe('gateway export', () => {
     expect(invalid.isError).toBe(true);
     const unknown = await gw.callTool('delete_everything', {});
     expect(unknown.isError).toBe(true);
-    const write = await gw.callTool('create_contact', { name: 'x' });
+    const write = await gw.callTool('create_customer', { name: 'x' });
     expect(write.isError).toBe(true);
     expect(fetchImpl).toHaveBeenCalledTimes(1);
 

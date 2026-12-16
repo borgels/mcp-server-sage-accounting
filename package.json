@@ -45,7 +45,7 @@
     "bookkeeping",
     "uk"
   ],
-  "author": "",
+  "author": "Borgels Services ApS",
   "license": "FSL-1.1-ALv2",
   "engines": {
     "node": ">=22"

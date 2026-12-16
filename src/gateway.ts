@@ -175,8 +175,11 @@ export interface SageGatewayOptions
   /** The app's client secret. Required; a secret. */
   clientSecret: string;
   /**
-   * The refresh token the person's consent gave. Required; a secret. Sage replaces it at every renewal: save the new
-   * one from `onRefreshToken` before the next call.
+   * The refresh token the person's consent gave. Required; a secret. Sage replaces it at every renewal and the old one
+   * stops working: keep the new one in `onRefreshToken`. The call waits for it, and when it rejects nothing is sent.
+   * A host that makes an instance per call should also keep the access token (`onAccessToken`) and pass it back
+   * (`accessToken`, `accessTokenExpiresAt`), and renew one call at a time per connection: two instances that renew
+   * with the same refresh token at once leave one of them with a refresh token Sage no longer takes.
    */
   refreshToken: string;
   /** The business (X-Business) every call is made in: Sage's 32-character business id. Required. */
@@ -285,7 +288,7 @@ export const sageServerInfo: GatewayServerInfo = Object.freeze({ functionsVersio
 /** What the host gave as secrets, in every form: every error is masked against them. */
 function givenSecrets(options: unknown): string[] {
   const record = (options && typeof options === 'object' ? options : {}) as Record<string, unknown>;
-  return [record.clientSecret, record.refreshToken].flatMap(value => (typeof value === 'string' ? [value, value.trim()] : []));
+  return [record.clientSecret, record.refreshToken, record.accessToken].flatMap(value => (typeof value === 'string' ? [value, value.trim()] : []));
 }
 
 /** A secret as the gateway admits it (src/key-admission.ts), or a refusal that holds no piece of it. */

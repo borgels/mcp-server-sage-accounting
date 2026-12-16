@@ -1,4 +1,5 @@
 import { z } from 'zod/v4';
+import { SageHttpError } from '../errors.js';
 import { encodePathParam } from '../path-params.js';
 import { FORBIDDEN_WRITE_KEY, type QueryValue, type UpstreamClient } from './client.js';
 import {
@@ -85,6 +86,19 @@ export interface BusinessSettings extends FinancialYearSettings {
   readonly vatReturnFrequency: string | null;
 }
 
+/**
+ * The financial settings, or null when the signed-in user may not read them: financial_settings needs access to the
+ * Settings area in Sage, which a user with access to sales or contacts only does not have.
+ */
+export async function businessSettingsOrNull(client: UpstreamClient): Promise<BusinessSettings | null> {
+  try {
+    return await businessSettings(client);
+  } catch (error) {
+    if (error instanceof SageHttpError && error.status === 403) return null;
+    throw error;
+  }
+}
+
 export async function businessSettings(client: UpstreamClient): Promise<BusinessSettings> {
   const raw = await client.get<Record<string, unknown>>('/financial_settings');
   const yearEnd = date(raw?.year_end_date);
@@ -106,7 +120,13 @@ export async function businessSettings(client: UpstreamClient): Promise<Business
 
 export const partyShape = z.object({ id: z.string(), name: z.string().nullable() }).nullable();
 export const amount = z.string().nullable().describe('Decimal string with two decimals, in `currency`.');
-export const financialYearShape = z.object({ start: z.string(), end: z.string() });
+export const financialYearShape = z.object({
+  start: z.string(),
+  end: z.string(),
+  fromAccountsStart: z
+    .boolean()
+    .describe('True when the year is taken to start when the accounts in Sage start (a short or long first year). Sage cannot tell whether the first accounting period started then: give fromDate when it did not.'),
+});
 
 export const artefactShape = z.object({
   id: z.string(),

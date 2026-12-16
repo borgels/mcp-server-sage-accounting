@@ -332,6 +332,29 @@ export function sageErrorCode(value: unknown): SageErrorCode | undefined {
  * Retry-After and the vendor's request id (only in the form such ids have,
  * see requestIdFrom), nothing from the response body: the message is our own.
  */
+/**
+ * A change whose outcome is not known: it timed out, the connection broke after it was sent, or Sage answered 408 or
+ * 5xx. It may have been carried out. When it carried an idempotency id, repeating the call with the same retry key
+ * sends the same id, and Sage carries it out at most once.
+ */
+export class SageChangeUnknownError extends Error {
+  readonly status?: number;
+  readonly requestId?: string;
+  readonly retryKey?: string;
+
+  constructor(input: { reason: string; retryKey?: string; status?: number; requestId?: string }) {
+    const retry = input.retryKey && /^[0-9a-f]{32}$/.test(input.retryKey) ? input.retryKey : undefined;
+    super(
+      `The change may have been carried out in Sage: ${input.reason} Check in Sage before repeating it` +
+        (retry ? `, or repeat the same call with retryKey "${retry}": Sage then carries it out at most once (for 7 days).` : '.'),
+    );
+    this.name = 'SageChangeUnknownError';
+    this.status = input.status;
+    this.requestId = vendorRequestId(input.requestId);
+    this.retryKey = retry;
+  }
+}
+
 export class SageHttpError extends Error {
   readonly status: number;
   readonly url: string;
@@ -451,8 +474,9 @@ export class SageTokenError extends Error {
  * refused, gives its status and request id.
  */
 export function failureMetadata(error: unknown): FailureMetadata | undefined {
-  if (!(error instanceof SageHttpError) && !(error instanceof UpstreamRedirectError) && !(error instanceof SageTokenError)) return undefined;
+  if (!(error instanceof SageHttpError) && !(error instanceof UpstreamRedirectError) && !(error instanceof SageTokenError) && !(error instanceof SageChangeUnknownError)) return undefined;
   const status = error.status;
+  if (status === undefined) return undefined;
   if (!Number.isInteger(status) || status < 100 || status > 599) return undefined;
   const requestId = vendorRequestId(error.requestId);
   return requestId === undefined ? { httpStatus: status } : { httpStatus: status, requestId };

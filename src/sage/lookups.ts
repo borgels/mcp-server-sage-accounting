@@ -6,6 +6,7 @@ import {
   artefact,
   artefactShape,
   businessSettings,
+  businessSettingsOrNull,
   financialYearShape,
   getRecord,
   ledgerAccount,
@@ -51,9 +52,13 @@ export const checkConnectionOutputShape = {
       name: z.string().nullable(),
       country: z.string().nullable(),
       subscription: z.string().nullable().describe('ACCOUNTING (Plus), ACCOUNTING_10 or ACCOUNTS (Standard), START or MICRO (Start).'),
-      currency: z.string().nullable(),
+      currency: z.string().nullable().describe('The base currency; null when the user may not read the business’s settings.'),
     })
     .nullable(),
+  settingsReadable: z
+    .boolean()
+    .nullable()
+    .describe('Whether the user may read the business’s settings in Sage. Without it the financial year is not known, and summaries over a year need dates.'),
   businessCount: z.number().int().nullable().describe('How many businesses the user can open in Sage.'),
   userInitials: z.string().nullable().describe('The initials Sage writes on every change made through this connection.'),
 };
@@ -69,12 +74,12 @@ function reasonOf(error: unknown): ConnectionReason {
 }
 
 function notConnected(reason: ConnectionReason, businessCount: number | null = null) {
-  return { connected: false, reason, message: REASON_TEXT[reason], business: null, businessCount, userInitials: null };
+  return { connected: false, reason, message: REASON_TEXT[reason], business: null, settingsReadable: null, businessCount, userInitials: null };
 }
 
 /**
  * Whether the connection works: the token is accepted, the user can open the business the connection works in, the
- * subscription is active, and the user may read its settings. On failure a reason code and one sentence, never
+ * subscription is active. Whether the user may read the business's settings is reported, not required. On failure a reason code and one sentence, never
  * Sage's own text.
  */
 export async function checkConnection(client: UpstreamClient) {
@@ -96,7 +101,8 @@ export async function checkConnection(client: UpstreamClient) {
     const subscriptions = (Array.isArray(raw?.subscriptions) ? raw.subscriptions : []) as Record<string, unknown>[];
     const accounting = subscriptions.find(sub => typeof sub.id === 'string' && /^(?:ACCOUNTING|ACCOUNTING_10|ACCOUNTS|START|MICRO)$/.test(sub.id));
     if (accounting && accounting.active === false) return notConnected('business_inactive', businesses.length);
-    const settings = await businessSettings(client);
+    // A user without access to Settings in Sage is still connected: only the financial year and currency are unknown.
+    const settings = await businessSettingsOrNull(client);
     const user = await client.get<Record<string, unknown>>('/user').catch(() => null);
     return {
       connected: true,
@@ -107,8 +113,9 @@ export async function checkConnection(client: UpstreamClient) {
         name: text(raw?.name) ?? text(raw?.displayed_as),
         country: link(raw?.country)?.id ?? null,
         subscription: typeof accounting?.id === 'string' ? accounting.id : null,
-        currency: settings.currency,
+        currency: settings?.currency ?? null,
       },
+      settingsReadable: settings !== null,
       businessCount: businesses.length,
       userInitials: text(user?.initials),
     };
@@ -143,7 +150,7 @@ export const businessOutputShape = {
   subscription: z.string().nullable(),
   currency: z.string(),
   financialYear: financialYearShape.describe('The current financial year, from the business’s own year end (not the calendar year).'),
-  previousFinancialYear: financialYearShape,
+  previousFinancialYear: financialYearShape.nullable().describe('Null when the accounts in Sage start in the current year.'),
   accountsStart: z.string().nullable(),
   yearEndLockdownDate: z.string().nullable().describe('Nothing can be posted on or before this date.'),
   accountingType: z.string().nullable().describe('accrual or cash.'),
@@ -382,10 +389,64 @@ export async function listTaxRates(client: UpstreamClient) {
 // VAT
 
 /** VAT returns of the business (UK: GET /tax_returns), newest first. Submission to HMRC is done in Sage. */
+export const vatReturnsOutputShape = {
+  returns: z.array(
+    z.object({
+      id: z.string(),
+      kind: z.enum(['return', 'draft']).describe('return: a return in Sage (submitted or not); draft: a draft return.'),
+      number: z.string().nullable(),
+      periodStart: z.string().nullable(),
+      periodEnd: z.string().nullable(),
+      status: z.string().nullable(),
+      total: z.string().nullable().describe('VAT to pay (negative: to reclaim), two decimals, in the base currency.'),
+      paid: z.boolean().nullable(),
+      submittedDate: z.string().nullable(),
+    }),
+  ),
+  count: z.number().int(),
+  notShown: z.array(z.string()).describe('What the user may not read in Sage (returns or drafts), so it is not in the answer.'),
+};
+
+/**
+ * VAT returns and draft returns (UK), newest first. Reading returns needs Full Access to Statutory reporting in Sage,
+ * drafts only Read Only: a user who may read one and not the other gets what they may read, and the answer says so.
+ */
 export async function listVatReturns(client: UpstreamClient, input: { fromDate?: string; toDate?: string; limit?: number }) {
-  const { items } = await listAll(client, '/tax_returns', { from_period_start_date: input.fromDate, to_period_start_date: input.toDate, attributes: 'all' }, 5);
-  const returns = items
-    .map(raw => nestedFailuresAsStatus(withoutBankDetails(raw)) as Record<string, unknown>)
-    .sort((a, b) => String(b.to_date ?? b.period_end_date ?? '').localeCompare(String(a.to_date ?? a.period_end_date ?? '')));
-  return { returns: returns.slice(0, input.limit ?? 20), count: Math.min(returns.length, input.limit ?? 20) };
+  const query = { from_period_start_date: input.fromDate, to_period_start_date: input.toDate, attributes: 'all' };
+  const notShown: string[] = [];
+  const read = async (path: string, kind: 'return' | 'draft') => {
+    try {
+      return (await listAll(client, path, path === '/tax_returns' ? query : { attributes: 'all' }, 5)).items.map(raw => vatReturn(raw, kind));
+    } catch (error) {
+      if (error instanceof SageHttpError && (error.status === 403 || error.status === 404)) {
+        notShown.push(kind === 'return' ? 'returns' : 'drafts');
+        return null;
+      }
+      throw error;
+    }
+  };
+  const returns = await read('/tax_returns', 'return');
+  const drafts = await read('/draft_tax_returns', 'draft');
+  if (returns === null && drafts === null) {
+    throw new Error('The signed-in user may not read VAT returns in Sage (Statutory reporting). Ask a user with access.');
+  }
+  const inRange = (row: ReturnType<typeof vatReturn>) =>
+    (!input.fromDate || (row.periodStart ?? '') >= input.fromDate) && (!input.toDate || (row.periodStart ?? '') <= input.toDate);
+  const all = [...(returns ?? []), ...(drafts ?? []).filter(inRange)].sort((x, y) => String(y.periodEnd ?? '').localeCompare(String(x.periodEnd ?? '')));
+  const limited = all.slice(0, input.limit ?? 20);
+  return { returns: limited, count: limited.length, notShown };
+}
+
+function vatReturn(raw: Record<string, unknown>, kind: 'return' | 'draft') {
+  return {
+    id: String(raw.id ?? ''),
+    kind,
+    number: text(raw.tax_return_number) ?? text(raw.displayed_as),
+    periodStart: date(raw.period_start_date) ?? date(raw.from_date),
+    periodEnd: date(raw.period_end_date) ?? date(raw.to_date),
+    status: link(raw.status)?.id ?? null,
+    total: money(raw.total_amount),
+    paid: typeof raw.paid === 'boolean' ? raw.paid : null,
+    submittedDate: date(raw.submitted_date),
+  };
 }

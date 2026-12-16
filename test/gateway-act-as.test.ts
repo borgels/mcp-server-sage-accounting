@@ -7,7 +7,7 @@ import { currentActAs } from '../src/sage/policy.js';
 import { BASE, iid, testGateway } from './helpers.js';
 
 const KEY = 'Zq7pX2vK9mWb4TnR8yLc3HdJ6fGs1QeU';
-const EMAIL = 'Mette.Hansen@Demobyg.sage';
+const EMAIL = 'Mette.Hansen@Demobyg.example';
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
@@ -24,7 +24,7 @@ function gateway(refuse?: ActAsRefusedError) {
     seen.push(person);
     if (String(input).endsWith('/user')) {
       if (refuse?.refusal === 'no_user') return json({ id: 'u1' });
-      if (refuse?.refusal === 'not_permitted') return json({ id: 'u1', email: 'someone.else@demobyg.sage' });
+      if (refuse?.refusal === 'not_permitted') return json({ id: 'u1', email: 'someone.else@demobyg.example' });
       return json({ id: 'u1', email: person?.toUpperCase() });
     }
     return json({ id: iid('i1'), name: 'n' });
@@ -56,8 +56,8 @@ describe('normaliseActAs', () => {
 describe('a gateway call with actAs', () => {
   it('gives the handler the person through the call scope, and only for that call', async () => {
     const { gw, seen } = gateway();
-    expect((await gw.callTool('create_contact', { name: 'n' }, { caller: 'p1', actAs: { email: EMAIL } })).isError).toBeUndefined();
-    expect((await gw.callTool('create_contact', { name: 'n' }, { caller: 'p1' })).isError).toBeUndefined();
+    expect((await gw.callTool('create_customer', { name: 'n' }, { caller: 'p1', actAs: { email: EMAIL } })).isError).toBeUndefined();
+    expect((await gw.callTool('create_customer', { name: 'n' }, { caller: 'p1' })).isError).toBeUndefined();
     // The change with a person first reads Sage's /user (the connection must be the person's own), then posts.
     expect(seen).toEqual([EMAIL.toLowerCase(), EMAIL.toLowerCase(), undefined]);
   });
@@ -65,7 +65,7 @@ describe('a gateway call with actAs', () => {
   it('answers a refusal from the handler with actAsRefused and a fixed text, never the email', async () => {
     for (const refusal of ['no_user', 'not_permitted'] as const) {
       const { gw } = gateway(new ActAsRefusedError(refusal));
-      const result = await gw.callTool('create_contact', { name: 'n' }, { caller: 'p1', actAs: { email: EMAIL } });
+      const result = await gw.callTool('create_customer', { name: 'n' }, { caller: 'p1', actAs: { email: EMAIL } });
       expect(result.isError).toBe(true);
       expect(result.actAsRefused).toBe(refusal);
       expect(JSON.stringify(result).toLowerCase()).not.toContain(EMAIL.toLowerCase());
@@ -75,7 +75,7 @@ describe('a gateway call with actAs', () => {
   it('refuses a malformed person before anything is sent, null included', async () => {
     for (const actAs of [{ email: 'not an email' }, null, { email: 'a\u0000b@sage.test' }]) {
       const { gw, seen } = gateway();
-      const result = await gw.callTool('create_contact', { name: 'n' }, { caller: 'p1', actAs: actAs as never });
+      const result = await gw.callTool('create_customer', { name: 'n' }, { caller: 'p1', actAs: actAs as never });
       expect(result, JSON.stringify(actAs)).toMatchObject({ isError: true, actAsRefused: 'invalid' });
       expect(seen).toEqual([]);
     }
@@ -84,17 +84,17 @@ describe('a gateway call with actAs', () => {
   it('keeps the person of each call to that call when calls run at the same time', async () => {
     const { gw, seen } = gateway();
     await Promise.all([
-      gw.callTool('create_contact', { name: 'a' }, { actAs: { email: 'a@demobyg.sage' } }),
-      gw.callTool('create_contact', { name: 'b' }, { actAs: { email: 'b@demobyg.sage' } }),
-      gw.callTool('create_contact', { name: 'c' }),
+      gw.callTool('create_customer', { name: 'a' }, { actAs: { email: 'a@demobyg.example' } }),
+      gw.callTool('create_customer', { name: 'b' }, { actAs: { email: 'b@demobyg.example' } }),
+      gw.callTool('create_customer', { name: 'c' }),
     ]);
-    expect([...seen].sort()).toEqual(['a@demobyg.sage', 'a@demobyg.sage', 'b@demobyg.sage', 'b@demobyg.sage', undefined].sort());
+    expect([...seen].sort()).toEqual(['a@demobyg.example', 'a@demobyg.example', 'b@demobyg.example', 'b@demobyg.example', undefined].sort());
   });
 
   it('never writes the email to the audit', async () => {
     const { gw, records } = gateway();
     await gw.callTool('get_contact', { contactId: iid('i1') }, { caller: 'p1', actAs: { email: EMAIL } });
-    await gw.callTool('create_contact', { name: 'n' }, { caller: 'p1', actAs: { email: EMAIL } });
+    await gw.callTool('create_customer', { name: 'n' }, { caller: 'p1', actAs: { email: EMAIL } });
     expect(records.length).toBeGreaterThan(0);
     expect(JSON.stringify(records).toLowerCase()).not.toContain(EMAIL.toLowerCase());
   });
@@ -114,7 +114,7 @@ describe('the refusal of a malformed person', () => {
     const results = [];
     for (const apiKey of ['Zq7pactAsRK9mWb4TnR8yLc3Hd', 'Zq7pX2vK9mWb4TnR8yLc3HdJ6f']) {
       const gw = testGateway({ apiKey, baseUrl: BASE, fetchImpl: async () => json({}), maxAttempts: 1, policy: { enableWrites: true } });
-      const result = await gw.callTool('create_contact', { name: 'n' }, { actAs: null as never });
+      const result = await gw.callTool('create_customer', { name: 'n' }, { actAs: null as never });
       expect(result.isError).toBe(true);
       expect(result.actAsRefused).toBe('invalid');
       expect(JSON.stringify(result)).not.toContain(apiKey);
@@ -124,6 +124,6 @@ describe('the refusal of a malformed person', () => {
   });
 
   it('keeps dotted addresses that are valid', () => {
-    expect(normaliseActAs({ email: 'mette.k.hansen@demobyg.sage' })).toEqual({ email: 'mette.k.hansen@demobyg.sage' });
+    expect(normaliseActAs({ email: 'mette.k.hansen@demobyg.example' })).toEqual({ email: 'mette.k.hansen@demobyg.example' });
   });
 });

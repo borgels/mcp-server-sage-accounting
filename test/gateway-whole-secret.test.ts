@@ -81,7 +81,7 @@ describe('the whole key', () => {
       const escaped = JSON.stringify(key).slice(1, -1);
       const body = {
         raw: `before ${key} after`,
-        url: `https://shop.sage/?k=${encoded}`,
+        url: `https://shop.example/?k=${encoded}`,
         json: JSON.stringify({ k: key }),
         [key]: 1,
         deeper: [{ value: key }],
@@ -90,7 +90,7 @@ describe('the whole key', () => {
       expect(result.isError).toBeUndefined();
       expect(result.structuredContent).toEqual({
         raw: `before ${MARKER} after`,
-        url: `https://shop.sage/?k=${MARKER}`,
+        url: `https://shop.example/?k=${MARKER}`,
         json: `{"k":"${MARKER}"}`,
         [MARKER]: 1,
         deeper: [{ value: MARKER }],

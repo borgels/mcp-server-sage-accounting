@@ -1,5 +1,6 @@
 import { ConfigError, readEnvBoolean, readEnvInteger, readEnvString, type Env } from '../config-env.js';
 import {
+  SageChangeUnknownError,
   SageHttpError,
   SageTokenError,
   describeUrl,
@@ -13,6 +14,7 @@ import {
   type SageErrorCode,
 } from '../errors.js';
 import { USER_AGENT } from '../version.js';
+import { currentRetryKey } from './retry-key.js';
 import { isBusinessId } from './values.js';
 
 /**
@@ -32,9 +34,22 @@ export interface SageClientOptions {
   refreshToken?: string;
   /**
    * Called when the token endpoint answers with a new refresh token. Sage rotates it at every renewal and the old one
-   * stops working: save the new one before the next call. A failing callback does not fail the call.
+   * stops working at once. The client waits for it before anything else is sent; when it throws or rejects, the call
+   * fails with REFRESH_NOT_KEPT, nothing is sent to Sage and the new access token is not taken into use.
    */
   onRefreshToken?: (refreshToken: string) => void | Promise<void>;
+  /**
+   * An access token the host kept from an earlier instance (from `onAccessToken`), used until shortly before
+   * `accessTokenExpiresAt` (epoch milliseconds) instead of renewing. A secret. Lets a host that makes an instance per
+   * call renew only every few minutes, not at every call.
+   */
+  accessToken?: string;
+  accessTokenExpiresAt?: number;
+  /**
+   * Called with each new access token and when it expires (epoch milliseconds), after the refresh token is kept.
+   * A host stores it and passes it back as `accessToken`. A failing callback does not fail the call.
+   */
+  onAccessToken?: (accessToken: string, expiresAt: number) => void | Promise<void>;
   /**
    * The business (X-Business) every request is made in: Sage's 32-character id from GET /businesses. When omitted,
    * read from SAGE_BUSINESS_ID; without it the client picks the person's only business, or Sage's lead business when
@@ -90,6 +105,10 @@ export const DEFAULT_BASE_URL = 'https://api.accounting.sage.com/v3.1';
 export const DEFAULT_TOKEN_URL = 'https://oauth.accounting.sage.com/token';
 
 /** Hosts the tokens may be sent to (exact host or any subdomain). Loopback http is always allowed for local mocks. */
+/** The call's error when the host could not keep Sage's new refresh token. */
+export const REFRESH_NOT_KEPT =
+  'Refused: the new refresh token from Sage could not be kept by the host, so nothing was sent to Sage. Retry the call.';
+
 export const UPSTREAM_HOST_SUFFIXES: readonly string[] = ['accounting.sage.com'];
 
 export const DEFAULT_MAX_RESPONSE_BYTES = 10 * 1024 * 1024;
@@ -170,6 +189,8 @@ export const ALLOWED_WRITES: ReadonlyArray<{ method: HttpMethod; path: RegExp }>
   { method: 'POST', path: new RegExp(`^/sales_credit_notes/${ID}/release$`) },
   { method: 'DELETE', path: new RegExp(`^/sales_credit_notes/${ID}$`) },
   { method: 'POST', path: /^\/purchase_invoices$/ },
+  { method: 'POST', path: new RegExp(`^/purchase_invoices/${ID}/release$`) },
+  { method: 'DELETE', path: new RegExp(`^/purchase_invoices/${ID}$`) },
   { method: 'POST', path: /^\/purchase_credit_notes$/ },
   { method: 'POST', path: /^\/contact_payments$/ },
   { method: 'POST', path: /^\/journals$/ },
@@ -270,6 +291,7 @@ export class SageClient implements UpstreamClient {
   private readonly clientSecret?: string;
   private refreshToken?: string;
   private readonly onRefreshToken?: (refreshToken: string) => void | Promise<void>;
+  private readonly onAccessToken?: (accessToken: string, expiresAt: number) => void | Promise<void>;
   private business?: string;
   private pendingBusiness?: Promise<string>;
   private readonly allowedBusinesses?: ReadonlySet<string>;
@@ -292,7 +314,16 @@ export class SageClient implements UpstreamClient {
     this.clientSecret = options.clientSecret ?? readEnvString('SAGE_CLIENT_SECRET', credentialEnv);
     this.refreshToken = options.refreshToken ?? readEnvString('SAGE_REFRESH_TOKEN', credentialEnv);
     this.onRefreshToken = options.onRefreshToken;
+    this.onAccessToken = options.onAccessToken;
     this.redactor = new SecretRedactor().addHeader(API_KEY_HEADER).addSecret(this.clientSecret).addSecret(this.refreshToken);
+    if (options.accessToken !== undefined) {
+      const given = options.accessToken.trim();
+      const expiresAt = options.accessTokenExpiresAt;
+      if (!/^[\x21-\x7e]{16,16384}$/.test(given)) throw new ConfigError('accessToken must be 16 or more printable ASCII characters.');
+      if (typeof expiresAt !== 'number' || !Number.isFinite(expiresAt)) throw new ConfigError('accessTokenExpiresAt must be given with accessToken (epoch milliseconds).');
+      this.redactor.addSecret(given);
+      this.access = { token: given, expiresAt };
+    }
     const business = options.businessId ?? readEnvString('SAGE_BUSINESS_ID', credentialEnv);
     if (business !== undefined) {
       if (!isBusinessId(business.trim())) throw new ConfigError('SAGE_BUSINESS_ID must be a Sage business id (32 hexadecimal characters).');
@@ -483,28 +514,38 @@ export class SageClient implements UpstreamClient {
     }
     const given = typeof value.expires_in === 'string' && /^\d{1,6}$/.test(value.expires_in) ? Number(value.expires_in) : value.expires_in;
     const expiresIn = typeof given === 'number' && Number.isInteger(given) && given > 0 && given <= 86_400 ? given : 300;
-    // Earlier access tokens stay redacted for two renewals: one dropped after a 401 may still be valid, and errors
-    // in flight may hold it. Older ones have expired and are let go.
-    const previous = this.access?.token;
+    // The new access token is redacted from now on, also when it is never taken into use.
     this.redactor.addSecret(token);
+    const rotated = value.refresh_token;
+    if (typeof rotated === 'string' && /^[\x21-\x7e]{16,8192}$/.test(rotated) && rotated !== this.refreshToken) {
+      // Sage rotates refresh tokens: the new one is used from now on, and both stay redacted. The host keeps the new
+      // one before anything else is sent: a change carried out while the host lost the token it now depends on would
+      // leave the connection unusable. A host that cannot keep it gets an error, nothing is sent, and the access token
+      // is not taken into use.
+      this.redactor.addSecret(rotated);
+      this.refreshToken = rotated;
+      if (this.onRefreshToken) {
+        try {
+          await this.onRefreshToken(rotated);
+        } catch {
+          throw new Error(REFRESH_NOT_KEPT);
+        }
+      }
+    }
+    // Only a token taken into use retires the one before it. Earlier access tokens stay redacted for two renewals: one
+    // dropped after a 401 may still be valid, and errors in flight may hold it. Older ones have expired and are let go.
+    const previous = this.access?.token;
     if (previous && previous !== token) {
       this.retired.push(previous);
       while (this.retired.length > 2) this.redactor.removeSecret(this.retired.shift() as string);
     }
-    this.access = { token, expiresAt: this.now() + expiresIn * 1000 };
-    const rotated = value.refresh_token;
-    if (typeof rotated === 'string' && /^[\x21-\x7e]{16,8192}$/.test(rotated) && rotated !== this.refreshToken) {
-      // Sage rotates refresh tokens: the new one is used from now on, and both stay redacted.
-      this.redactor.addSecret(rotated);
-      this.refreshToken = rotated;
+    const expiresAt = this.now() + expiresIn * 1000;
+    this.access = { token, expiresAt };
+    if (this.onAccessToken) {
       try {
-        const stored: unknown = this.onRefreshToken?.(rotated);
-        // A host that stores the token asynchronously: a rejected promise must not become an unhandled rejection.
-        if (stored && typeof (stored as Promise<void>).then === 'function') {
-          await (stored as Promise<void>).then(undefined, () => undefined);
-        }
+        await this.onAccessToken(token, expiresAt);
       } catch {
-        // A host's callback failing does not fail the call; the token is in use in memory.
+        // Keeping the access token only saves renewals; the call goes on with it.
       }
     }
     return token;
@@ -550,7 +591,7 @@ export class SageClient implements UpstreamClient {
         headers['Content-Type'] = 'application/json';
         init.body = body;
       }
-      const result = await this.execute(method, url, init, idempotent ? 'retry' : 'once', async response => {
+      const sending = this.execute(method, url, init, idempotent ? 'retry' : 'once', async response => {
         if (isRedirect(response.status)) {
           await discardBody(response);
           throw new UpstreamRedirectError(this.redactor.redact(redirectRefusedMessage(response, method)), {
@@ -577,6 +618,7 @@ export class SageClient implements UpstreamClient {
         }
         return { body: (await readResponseBody(response, this.maxResponseBytes)) as T };
       });
+      const result = method === 'GET' ? await sending : await sending.catch((error: unknown) => Promise.reject(asChangeOutcome(error, idempotent)));
       if ('unauthorised' in result) {
         this.dropAccessToken(token);
         continue;
@@ -611,8 +653,11 @@ export class SageClient implements UpstreamClient {
         } catch (error) {
           const neverSent = isConnectionRefused(error);
           const mayRepeat = mode === 'retry' || ((mode === 'token' || mode === 'once') && neverSent);
-          delayMs = canRetry && mayRepeat && isTransientNetworkError(error) ? this.retryDelay(attempt, undefined, slept) : undefined;
-          if (delayMs === undefined) throw this.transportError(method, error);
+          // A read, or a change with an idempotency id, is also sent again after a timeout: Sage carries a repeated
+          // idempotency id out at most once.
+          const transient = isTransientNetworkError(error) || (mode === 'retry' && isTimeoutError(error));
+          delayMs = canRetry && mayRepeat && transient ? this.retryDelay(attempt, undefined, slept) : undefined;
+          if (delayMs === undefined) throw this.transportError(method, error, neverSent);
         }
 
         if (response) {
@@ -624,13 +669,10 @@ export class SageClient implements UpstreamClient {
             try {
               return await handle(response);
             } catch (error) {
-              if (isTimeoutError(error)) throw this.transportError(method, error);
-              if (!isTransientNetworkError(error) || mode !== 'retry') {
-                if (isTransientNetworkError(error)) throw this.transportError(method, error);
-                throw error;
-              }
-              delayMs = canRetry ? this.retryDelay(attempt, undefined, slept) : undefined;
-              if (delayMs === undefined) throw this.transportError(method, error);
+              const broken = isTransientNetworkError(error) || isTimeoutError(error);
+              if (!broken) throw error;
+              delayMs = canRetry && mode === 'retry' ? this.retryDelay(attempt, undefined, slept) : undefined;
+              if (delayMs === undefined) throw this.transportError(method, error, false);
             }
           }
           await discardBody(response);
@@ -655,14 +697,41 @@ export class SageClient implements UpstreamClient {
   }
 
   // Our own words with the method only: the address is configuration and is not quoted.
-  private transportError(method: HttpMethod, error: unknown): Error {
+  private transportError(method: HttpMethod, error: unknown, neverSent: boolean): Error {
     if (isTimeoutError(error)) {
-      return new Error(this.redactor.redact(`Sage API request timed out after ${this.timeoutMs} ms (${method}).`));
+      return new SageTransportError(this.redactor.redact(`Sage API request timed out after ${this.timeoutMs} ms (${method}).`), false);
     }
     const code = (error instanceof Error ? (error.cause as { code?: unknown } | undefined)?.code : undefined) ?? undefined;
     const shown = typeof code === 'string' && SHOWN_NETWORK_CODES.has(code) ? ` (${code})` : '';
-    return new Error(this.redactor.redact(`Network error calling the Sage API (${method})${shown}.`), { cause: error });
+    return new SageTransportError(this.redactor.redact(`Network error calling the Sage API (${method})${shown}.`), neverSent, error);
   }
+}
+
+/** A request that timed out or whose connection failed. `neverSent`: the connection was never opened. */
+export class SageTransportError extends Error {
+  constructor(
+    message: string,
+    readonly neverSent: boolean,
+    cause?: unknown,
+  ) {
+    super(message, cause === undefined ? undefined : { cause });
+    this.name = 'Error';
+  }
+}
+
+/** Statuses after which a change may still have been carried out. */
+const UNKNOWN_OUTCOME_STATUS = new Set([408, 500, 502, 503, 504]);
+
+/** The error of a change whose outcome is not known, or the error as it was. */
+function asChangeOutcome(error: unknown, idempotent: boolean): unknown {
+  const retryKey = idempotent ? currentRetryKey() : undefined;
+  if (error instanceof SageTransportError && !error.neverSent) {
+    return new SageChangeUnknownError({ reason: `${error.message}`, retryKey });
+  }
+  if (error instanceof SageHttpError && UNKNOWN_OUTCOME_STATUS.has(error.status)) {
+    return new SageChangeUnknownError({ reason: `Sage answered HTTP ${error.status}.`, retryKey, status: error.status, requestId: error.requestId });
+  }
+  return error;
 }
 
 /** A connection that was refused or could not be opened: nothing reached Sage. */

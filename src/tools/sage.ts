@@ -1,5 +1,6 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod/v4';
+import { newRetryKey, RETRY_KEY, runWithRetryKey } from '../sage/retry-key.js';
 import {
   DELETE_TOOL_ANNOTATIONS,
   READ_TOOL_ANNOTATIONS,
@@ -27,14 +28,14 @@ import {
   attachFile,
   ATTACHMENT_CONTEXTS,
   contactFields,
-  contactRow,
   convertQuoteToInvoice,
   createContact,
-  createContacts,
   createJournal,
   createProduct,
   createPurchaseCreditNote,
   createPurchaseInvoice,
+  releasePurchaseInvoice,
+  deleteDraftPurchaseInvoice,
   createQuote,
   createSalesCreditNote,
   createSalesInvoice,
@@ -72,6 +73,7 @@ import {
   listQuotes,
   listTaxRates,
   listVatReturns,
+  vatReturnsOutputShape,
   productListOutputShape,
   quoteListOutputShape,
   selectBusiness,
@@ -112,9 +114,11 @@ export interface RedactingClient extends UpstreamClient {
   readonly redactor: SecretRedactor;
 }
 
-export type SageChangeAction = 'create' | 'update' | 'delete' | 'release' | 'convert' | 'record' | 'attach';
+export type SageChangeAction = 'create' | 'update' | 'delete' | 'release' | 'convert' | 'record' | 'attach' | 'select';
 export type SageChangeRecord =
-  | 'contact'
+  | 'business'
+  | 'customer'
+  | 'supplier'
   | 'sales_quote'
   | 'sales_invoice'
   | 'sales_credit_note'
@@ -203,14 +207,33 @@ export interface ToolDefinition<S extends z.ZodRawShape = z.ZodRawShape> {
   handler: (client: UpstreamClient, input: z.infer<z.ZodObject<S>>) => Promise<unknown>;
 }
 
+/** Changes that create something in Sage, each with an idempotency id: these take a retry key. */
+const CREATING: ReadonlySet<SageChangeAction> = new Set(['create', 'convert', 'record']);
+
+/**
+ * The retry key of a change that creates something. Every idempotency id the call sends is derived from it, so a
+ * call repeated with the same key is carried out at most once by Sage (for 7 days).
+ */
+export const retryKeyInput = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .regex(RETRY_KEY, 'must be 32 hexadecimal characters')
+  .optional()
+  .describe(
+    'Only when repeating a change whose answer said it may have been carried out: the retryKey that answer gave. Sage then carries it out at most once. Leave out otherwise.',
+  );
+
 function defineTool<S extends z.ZodRawShape>(definition: Omit<ToolDefinition<S>, 'inputSchema' | 'outputSchema'>): ToolDefinition {
   const description = definition.returnsUpstreamContent
     ? `${definition.description} ${UNTRUSTED_CONTENT_NOTE}`
     : definition.description;
+  const inputShape = definition.change && CREATING.has(definition.change.action) ? { ...definition.inputShape, retryKey: retryKeyInput } : definition.inputShape;
   return {
     ...definition,
+    inputShape,
     description,
-    inputSchema: z.strictObject(definition.inputShape),
+    inputSchema: z.strictObject(inputShape),
     ...(definition.outputShape ? { outputSchema: z.strictObject(definition.outputShape) } : {}),
   } as unknown as ToolDefinition;
 }
@@ -235,6 +258,7 @@ const LINE_READS = [
   READ('/ledger_accounts'),
   READ('/tax_rates'),
   READ('/tax_rates/{taxRate}'),
+  READ('/ledger_accounts/{ledgerAccount}'),
   READ('/products/{productId}'),
   READ('/services/{serviceId}'),
 ];
@@ -253,14 +277,14 @@ const financialYearInput = z
   .describe('The business’s current or previous financial year, from its own year end in Sage (never the calendar year). Used when no dates are given.');
 const salesStatus = z.enum(['DRAFT', 'PRO_FORMA', 'UNPAID', 'PART_PAID', 'PAID', 'VOID']);
 const purchaseStatus = z.enum(['UNPAID', 'PART_PAID', 'PAID', 'DISPUTED']);
-const quoteStatus = z.enum(['DRAFT', 'PENDING', 'ACCEPTED', 'DECLINED', 'EXPIRED', 'INVOICED']);
+const quoteStatus = z.enum(['DRAFT', 'PENDING', 'ACCEPTED', 'DECLINED', 'EXPIRED', 'CONVERTED', 'INVOICED']);
 const quoteKind = z.enum(['quote', 'estimate']).optional().describe('quote (default) or estimate, as the business calls them in Sage.');
 const plain = (max: number) => z.string().trim().min(1).max(max).refine(value => !/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(value), 'no control characters');
 
 const invoiceListShape = {
   contactId: sageId('Only this contact.').optional(),
   status: z.string().trim().regex(/^[A-Z_]{3,20}$/).optional().describe('Only this status (see the status list in the description).'),
-  openOnly: z.boolean().optional().describe('Only unpaid and part-paid.'),
+  openOnly: z.boolean().optional().describe('Only unpaid and part-paid (and disputed purchase invoices).'),
   overdueOnly: z.boolean().optional().describe('Only open ones past their due date.'),
   fromDate: optionalDate('Invoice date from.'),
   toDate: optionalDate('Invoice date to.'),
@@ -306,13 +330,15 @@ const TOOL_TABLE: ToolDefinition[] = [
     name: 'sage_select_business',
     title: 'Select business (Sage Accounting)',
     description:
-      'Work in another of the signed-in user’s businesses: every call after this one is made in it (sent as X-Business). Changes nothing in Sage. Refused for a business this connection may not use.',
+      'Work in another of the signed-in user’s businesses: every call after this one, changes included, is made in it (sent as X-Business). Changes no data in Sage, but decides where later changes land, so it counts as a change. Refused for a business this connection may not use.',
     inputShape: { businessId: sageId('The business (list_businesses).') },
-    annotations: READ_TOOL_ANNOTATIONS,
+    annotations: WRITE_TOOL_ANNOTATIONS,
     returnsUpstreamContent: true,
     summary: 'Selected the business.',
     upstream: [READ('/businesses')],
+    // Choosing the business is none of the functions.
     functions: [],
+    change: change('select', 'business', { businessId: 'id' }),
     handler: async (client, input) => selectBusiness(client, input),
   }),
   defineTool({
@@ -493,55 +519,74 @@ const TOOL_TABLE: ToolDefinition[] = [
     handler: async (client, input) => getContact(client, input),
   }),
   defineTool({
-    name: 'sage_create_contact',
-    title: 'Create contact (Sage Accounting)',
-    description: `Create a customer or a supplier, with payment terms, address and contact details. Bank details cannot be set. ${WRITE_NOTE}`,
+    name: 'sage_create_customer',
+    title: 'Create customer (Sage Accounting)',
+    description: `Create a customer, with payment terms, address and contact details. Bank details cannot be set. Check with list_contacts first that the customer is not there already. ${WRITE_NOTE}`,
     inputShape: {
-      name: plain(200).describe('Name of the customer or supplier.'),
-      type: z.enum(['customer', 'supplier']).default('customer').describe('customer (default) or supplier.'),
+      name: plain(200).describe('Name of the customer.'),
       ...contactFields,
     },
     annotations: WRITE_TOOL_ANNOTATIONS,
     returnsUpstreamContent: true,
-    summary: 'Created the contact.',
+    summary: 'Created the customer.',
     upstream: [WRITE('POST', '/contacts')],
-    // Creating a supplier is supplier.create; creating a customer is none of the functions.
-    functions: ['supplier.create'],
-    change: change('create', 'contact', { type: 'kind', creditDays: 'code' }),
-    handler: async (client, input) => createContact(client, input),
+    // Creating a customer is none of the business functions.
+    functions: [],
+    change: change('create', 'customer', { creditDays: 'code' }),
+    handler: async (client, input) => createContact(client, { ...input, type: 'customer' }),
   }),
   defineTool({
-    name: 'sage_create_contacts',
-    title: 'Create contacts (Sage Accounting)',
-    description: `Create up to 200 customers or suppliers in one call, one after the other. Every row is checked before anything is sent; the answer has one outcome per row (ok, failed with the reason, or unknown: may have been created). Repeat only rows that failed. Bank details cannot be set. ${WRITE_NOTE}`,
-    inputShape: { items: batchItems(contactRow) },
-    outputShape: batchOutputShape(),
-    annotations: WRITE_TOOL_ANNOTATIONS,
-    returnsUpstreamContent: true,
-    summary: 'Created contacts.',
-    upstream: [WRITE('POST', '/contacts')],
-    batch: { maxItems: 200, itemLogFields: ['type'] },
-    functions: ['supplier.create'],
-    change: change('create', 'contact', { items: 'count' }),
-    handler: async (client, input) => createContacts(client, input),
-  }),
-  defineTool({
-    name: 'sage_update_contact',
-    title: 'Update contact (Sage Accounting)',
-    description: `Change a customer’s or supplier’s name, reference, payment terms, credit limit, VAT number, address, e-mail, phone or notes. Bank details cannot be changed. ${WRITE_NOTE}`,
+    name: 'sage_update_customer',
+    title: 'Update customer (Sage Accounting)',
+    description: `Change a customer’s name, reference, payment terms, credit limit, VAT number, address, e-mail, phone or notes. Refused for a contact that is not a customer. Bank details cannot be changed. ${WRITE_NOTE}`,
     inputShape: {
-      contactId: sageId('The contact.'),
+      contactId: sageId('The customer.'),
       name: plain(200).optional(),
       fields: z.strictObject(contactFields).optional().describe('Only the fields to change.'),
     },
     annotations: WRITE_TOOL_ANNOTATIONS,
     returnsUpstreamContent: true,
-    summary: 'Updated the contact.',
+    summary: 'Updated the customer.',
     upstream: [READ('/contacts/{contactId}'), WRITE('PUT', '/contacts/{contactId}')],
-    // Changing a contact's terms or address is none of the functions; bank details cannot be set.
+    // Changing terms or an address is none of the functions; bank details cannot be set.
     functions: [],
-    change: change('update', 'contact', { contactId: 'id', fields: 'fields' }),
-    handler: async (client, input) => updateContact(client, input),
+    change: change('update', 'customer', { contactId: 'id', fields: 'fields' }),
+    handler: async (client, input) => updateContact(client, { ...input, type: 'customer' }),
+  }),
+  defineTool({
+    name: 'sage_create_supplier',
+    title: 'Create supplier (Sage Accounting)',
+    description: `Create a supplier, with payment terms, address and contact details. Bank details cannot be set. Check with list_contacts first that the supplier is not there already. ${WRITE_NOTE}`,
+    inputShape: {
+      name: plain(200).describe('Name of the supplier.'),
+      ...contactFields,
+    },
+    annotations: WRITE_TOOL_ANNOTATIONS,
+    returnsUpstreamContent: true,
+    summary: 'Created the supplier.',
+    upstream: [WRITE('POST', '/contacts')],
+    // Creating a supplier is supplier.create (bank details cannot be set).
+    functions: ['supplier.create'],
+    change: change('create', 'supplier', { creditDays: 'code' }),
+    handler: async (client, input) => createContact(client, { ...input, type: 'supplier' }),
+  }),
+  defineTool({
+    name: 'sage_update_supplier',
+    title: 'Update supplier (Sage Accounting)',
+    description: `Change a supplier’s name, reference, payment terms, credit limit, VAT number, address, e-mail, phone or notes. Refused for a contact that is not a supplier. Bank details cannot be changed. ${WRITE_NOTE}`,
+    inputShape: {
+      contactId: sageId('The supplier.'),
+      name: plain(200).optional(),
+      fields: z.strictObject(contactFields).optional().describe('Only the fields to change.'),
+    },
+    annotations: WRITE_TOOL_ANNOTATIONS,
+    returnsUpstreamContent: true,
+    summary: 'Updated the supplier.',
+    upstream: [READ('/contacts/{contactId}'), WRITE('PUT', '/contacts/{contactId}')],
+    // Changing terms or an address is none of the functions; bank details cannot be set.
+    functions: [],
+    change: change('update', 'supplier', { contactId: 'id', fields: 'fields' }),
+    handler: async (client, input) => updateContact(client, { ...input, type: 'supplier' }),
   }),
 
   // -------------------------------------------------------------------------
@@ -551,7 +596,7 @@ const TOOL_TABLE: ToolDefinition[] = [
     name: 'sage_list_sales_quotes',
     title: 'List quotes (Sage Accounting)',
     description:
-      'Sales quotes (or estimates) with contact, date, expiry, status and totals. Status: DRAFT, PENDING, ACCEPTED, DECLINED, EXPIRED, INVOICED. "Which quotes to a customer have not become an invoice?" is status PENDING with the contact.',
+      'Sales quotes (or estimates) with contact, date, expiry, status and totals. Status: DRAFT, PENDING, ACCEPTED, DECLINED, EXPIRED, CONVERTED (turned into an invoice). "Which quotes to a customer have not become an invoice?" is status PENDING with the contact.',
     inputShape: {
       kind: quoteKind,
       contactId: sageId('Only this customer.').optional(),
@@ -607,11 +652,11 @@ const TOOL_TABLE: ToolDefinition[] = [
   defineTool({
     name: 'sage_update_sales_quote',
     title: 'Update quote (Sage Accounting)',
-    description: `Mark a quote declined (or pending again), or change its expiry date, reference or notes. ${WRITE_NOTE}`,
+    description: `Mark a quote accepted or declined (or pending again), or change its expiry date, reference or notes. ${WRITE_NOTE}`,
     inputShape: {
       kind: quoteKind,
       quoteId: sageId('The quote.'),
-      status: z.enum(['DECLINED', 'PENDING']).optional(),
+      status: z.enum(['ACCEPTED', 'DECLINED', 'PENDING']).optional(),
       expiryDate: optionalDate('New expiry date.'),
       reference: plain(100).optional(),
       notes: plain(2000).optional(),
@@ -692,13 +737,13 @@ const TOOL_TABLE: ToolDefinition[] = [
   defineTool({
     name: 'sage_convert_quote_to_invoice',
     title: 'Turn a quote into an invoice (Sage Accounting)',
-    description: `Turn a pending or accepted quote (or estimate) into a sales invoice with the same customer and lines; Sage marks the quote invoiced. This cannot be undone. ${WRITE_NOTE}`,
+    description: `Turn a pending or accepted quote (or estimate) into a sales invoice with the same customer, lines, currency and notes; Sage marks the quote converted. The invoice is a draft by default: check it, then release_sales_invoice. ${WRITE_NOTE}`,
     inputShape: {
       kind: quoteKind,
       quoteId: sageId('The quote.'),
       date: optionalDate('Invoice date (default today).'),
       dueDate: optionalDate('Due date (default from the customer’s terms).'),
-      draft: z.boolean().optional().describe('Default false: the invoice is posted. True makes a draft invoice.'),
+      draft: z.boolean().optional().describe('Default true: a draft invoice. False posts it at once.'),
     },
     annotations: WRITE_TOOL_ANNOTATIONS,
     returnsUpstreamContent: true,
@@ -846,22 +891,51 @@ const TOOL_TABLE: ToolDefinition[] = [
   defineTool({
     name: 'sage_create_purchase_invoice',
     title: 'Enter purchase invoice (Sage Accounting)',
-    description: `Enter a supplier’s invoice. Sage posts it at once (purchase invoices have no draft). Each line has a text, quantity, unit price excluding VAT and a ledger account (id or nominal code such as "5000"); the tax rate defaults to the standard rate. Due date defaults to the supplier’s terms. Nothing is paid. ${WRITE_NOTE}`,
+    description: `Enter a supplier’s invoice. Posted at once, or kept as a draft (draft: true) to check and release later. Refused when the supplier already has an invoice with the same reference. Each line has a text, quantity, unit price excluding VAT and a ledger account (id or nominal code such as "5000"); the tax rate defaults to the account’s own rate in Sage. Due date defaults to the supplier’s terms. Nothing is paid. ${WRITE_NOTE}`,
     inputShape: {
       contactId: sageId('The supplier.'),
       date: optionalDate('Invoice date (default today).'),
       dueDate: optionalDate('Due date (default from the supplier’s terms, else 30 days).'),
-      vendorReference: plain(100).optional().describe('The supplier’s invoice number.'),
+      vendorReference: plain(100).optional().describe('The supplier’s invoice number. Give it: an invoice is then never entered twice.'),
       notes: plain(2000).optional(),
+      draft: z.boolean().optional().describe('Default false: posted at once. True keeps it as a draft.'),
       lines: linesInput,
     },
     annotations: WRITE_TOOL_ANNOTATIONS,
     returnsUpstreamContent: true,
     summary: 'Entered the purchase invoice.',
-    upstream: [...LINE_READS, WRITE('POST', '/purchase_invoices')],
+    upstream: [...LINE_READS, READ('/purchase_invoices'), WRITE('POST', '/purchase_invoices')],
+    // Posted at once unless draft: true; a draft posts nothing until it is released.
     functions: ['ledger.post'],
-    change: change('create', 'purchase_invoice', { contactId: 'id', date: 'date', lines: 'count' }),
+    change: change('create', 'purchase_invoice', { contactId: 'id', date: 'date', draft: 'flag', lines: 'count' }),
     handler: async (client, input) => createPurchaseInvoice(client, input),
+  }),
+  defineTool({
+    name: 'sage_release_purchase_invoice',
+    title: 'Release draft purchase invoice (Sage Accounting)',
+    description: `Post a draft purchase invoice. Refused for anything that is not a draft. Nothing is paid. ${WRITE_NOTE}`,
+    inputShape: { invoiceId: sageId('The draft purchase invoice.') },
+    annotations: WRITE_TOOL_ANNOTATIONS,
+    returnsUpstreamContent: true,
+    summary: 'Released the purchase invoice.',
+    upstream: [READ('/purchase_invoices/{invoiceId}'), WRITE('POST', '/purchase_invoices/{invoiceId}/release')],
+    functions: ['ledger.post'],
+    change: change('release', 'purchase_invoice', { invoiceId: 'id' }),
+    handler: async (client, input) => releasePurchaseInvoice(client, input),
+  }),
+  defineTool({
+    name: 'sage_delete_draft_purchase_invoice',
+    title: 'Delete draft purchase invoice (Sage Accounting)',
+    description: 'Delete a purchase invoice that is still a draft. The status is checked right before; anything posted is refused.',
+    inputShape: { invoiceId: sageId('The draft purchase invoice.') },
+    annotations: DELETE_TOOL_ANNOTATIONS,
+    returnsUpstreamContent: true,
+    summary: 'Deleted the draft purchase invoice.',
+    upstream: [READ('/purchase_invoices/{invoiceId}'), WRITE('DELETE', '/purchase_invoices/{invoiceId}')],
+    // Deleting a draft posts nothing.
+    functions: [],
+    change: change('delete', 'purchase_invoice', { invoiceId: 'id' }),
+    handler: async (client, input) => deleteDraftPurchaseInvoice(client, input),
   }),
   defineTool({
     name: 'sage_create_purchase_credit_note',
@@ -1035,7 +1109,7 @@ const TOOL_TABLE: ToolDefinition[] = [
   defineTool({
     name: 'sage_list_vat_returns',
     title: 'VAT returns (Sage Accounting)',
-    description: 'The business’s VAT returns (UK) with period, status and amounts, newest first. Submitting a return to HMRC is done in Sage, not here.',
+    description: 'The business’s VAT returns and draft returns (UK) with period, status and the VAT to pay, newest first. A user who may read only drafts in Sage gets the drafts, and the answer says what is not shown. Submitting a return to HMRC is done in Sage, not here.',
     inputShape: {
       fromDate: optionalDate('Periods starting on or after.'),
       toDate: optionalDate('Periods starting on or before.'),
@@ -1043,8 +1117,9 @@ const TOOL_TABLE: ToolDefinition[] = [
     },
     annotations: READ_TOOL_ANNOTATIONS,
     returnsUpstreamContent: true,
+    outputShape: vatReturnsOutputShape,
     summary: 'Listed VAT returns.',
-    upstream: [READ('/tax_returns')],
+    upstream: [READ('/tax_returns'), READ('/draft_tax_returns')],
     functions: [],
     handler: async (client, input) => listVatReturns(client, input),
   }),
@@ -1196,7 +1271,13 @@ export async function executeTool(
   try {
     const handlerClient = tool.annotations.readOnlyHint ? readOnlyClient(client, tool.name) : client;
     await assertActingAsOwner(handlerClient, tool);
-    const result = await tool.handler(handlerClient, input as never);
+    // A change runs with its retry key: the caller's when it repeats a change whose outcome was not known, else a
+    // fresh one. The key is not passed on to the handler.
+    const { retryKey, ...rest } = input;
+    const key = typeof retryKey === 'string' && RETRY_KEY.test(retryKey) ? retryKey : newRetryKey();
+    const result = tool.annotations.readOnlyHint
+      ? await tool.handler(handlerClient, input as never)
+      : await runWithRetryKey(key, () => tool.handler(handlerClient, rest as never));
     const batch = asBatchOutcome(tool, result);
     await writeAuditEvent({
       requestId,
