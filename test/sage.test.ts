@@ -175,12 +175,13 @@ describe('deleting drafts', () => {
     expect(order).toEqual(['GET', 'DELETE']);
   });
 
-  it('refuses an issued invoice, quote or credit note and sends no DELETE', async () => {
+  it('refuses an issued invoice, quote, credit note or purchase invoice and sends no DELETE', async () => {
     const { gw, writes } = sage();
     for (const [tool, input] of [
       ['delete_draft_sales_invoice', { invoiceId: OPEN_ID }],
       ['delete_draft_sales_credit_note', { creditNoteId: OPEN_ID }],
       ['delete_draft_sales_quote', { quoteId: OPEN_ID }],
+      ['delete_draft_purchase_invoice', { invoiceId: OPEN_ID }],
     ] as const) {
       const result = await gw.callTool(tool, input);
       expect(result.isError, tool).toBe(true);
@@ -322,8 +323,12 @@ describe('checks before a change is sent', () => {
     expect(writes()).toEqual([]);
   });
 
-  it('records a receipt against the invoice’s own contact and the default bank account', async () => {
-    const { gw, writes } = sage();
+  it('records a receipt against the invoice’s own contact and the default bank account, and answers with Sage’s record', async () => {
+    const { gw, writes } = sage(request =>
+      request.method === 'POST' && request.path === '/contact_payments'
+        ? json({ id: h('pay1'), total_amount: '150.0', currency: { id: 'GBP' }, allocated_artefacts: [{ artefact: { id: h('other') }, amount: '150.0' }] }, 201)
+        : undefined,
+    );
     const result = await gw.callTool('record_contact_payment', { kind: 'customer_receipt', date: '2026-12-16', invoices: [{ invoiceId: OPEN_ID, amount: 200 }] });
     expect(result.isError, texts(result)[0]).toBeUndefined();
     const body = writes()[0]!.body as { contact_payment: Record<string, unknown> };
@@ -335,6 +340,8 @@ describe('checks before a change is sent', () => {
       total_amount: 200,
       allocated_artefacts: [{ artefact_id: OPEN_ID, amount: 200 }],
     });
+    // What Sage answered, not what was asked: after a repeat with a retry key that is the payment made first.
+    expect(result.structuredContent ?? JSON.parse(texts(result)[0]!.split('\n\n')[1]!)).toMatchObject({ total: '150.00', allocations: [{ invoiceId: h('other'), amount: '150.00' }] });
   });
 
   it('refuses a journal that does not balance, or a line with both sides', async () => {
@@ -466,6 +473,24 @@ describe('review fixes', () => {
     const repeated = await again.gw.callTool('create_journal', { reference: 'ADJ-1', lines, retryKey: retryKey! });
     expect(repeated.isError, texts(repeated)[0]).toBeUndefined();
     expect((again.writes()[0]!.body as { journal: { idempotency_id: string } }).journal.idempotency_id).toBe(ids[0]);
+    // The key belongs to that call: with other values, with another tool, or made up, it is refused before anything is sent.
+    const other = sage();
+    const changedLines = [{ ledgerAccount: '8030', debit: 999 }, { ledgerAccount: '0031', credit: 999 }] as never;
+    for (const [tool, input] of [
+      ['create_journal', { reference: 'ADJ-1', lines: changedLines, retryKey: retryKey! }],
+      ['create_journal', { reference: 'ADJ-9', lines, retryKey: retryKey! }],
+      ['create_customer', { name: 'Brackenfield Signs Ltd', retryKey: retryKey! }],
+      ['create_journal', { reference: 'ADJ-1', lines, retryKey: 'ab'.repeat(16) }],
+    ] as const) {
+      const refused = await other.gw.callTool(tool, input as never);
+      expect(refused.isError, tool).toBe(true);
+      expect(texts(refused)[0]).toContain('given for another change');
+    }
+    expect(other.writes()).toEqual([]);
+    // The same values written in another order are the same call.
+    const reordered = sage();
+    const sameCall = await reordered.gw.callTool('create_journal', { lines: [{ debit: 250, ledgerAccount: '8030' }, { credit: 250, ledgerAccount: '0031' }] as never, retryKey: retryKey!, reference: 'ADJ-1' });
+    expect(sameCall.isError, texts(sameCall)[0]).toBeUndefined();
     // A new call without the key gets a new id.
     const fresh = sage();
     await fresh.gw.callTool('create_journal', { reference: 'ADJ-2', lines });

@@ -1,6 +1,6 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod/v4';
-import { newRetryKey, RETRY_KEY, runWithRetryKey } from '../sage/retry-key.js';
+import { newRetryKey, RETRY_KEY, RETRY_KEY_REFUSED, retryKeyFits, runWithRetryKey } from '../sage/retry-key.js';
 import {
   DELETE_TOOL_ANNOTATIONS,
   READ_TOOL_ANNOTATIONS,
@@ -221,7 +221,7 @@ export const retryKeyInput = z
   .regex(RETRY_KEY, 'must be 32 hexadecimal characters')
   .optional()
   .describe(
-    'Only when repeating a change whose answer said it may have been carried out: the retryKey that answer gave. Sage then carries it out at most once. Leave out otherwise.',
+    'Only when repeating a change whose answer said it may have been carried out: the retryKey that answer gave, with exactly the same other values. Sage then carries it out at most once. A key from another change is refused. Leave out otherwise.',
   );
 
 function defineTool<S extends z.ZodRawShape>(definition: Omit<ToolDefinition<S>, 'inputSchema' | 'outputSchema'>): ToolDefinition {
@@ -1273,8 +1273,10 @@ export async function executeTool(
     await assertActingAsOwner(handlerClient, tool);
     // A change runs with its retry key: the caller's when it repeats a change whose outcome was not known, else a
     // fresh one. The key is not passed on to the handler.
+    // The key is bound to this tool and this input: a key from another call is refused before anything is sent.
     const { retryKey, ...rest } = input;
-    const key = typeof retryKey === 'string' && RETRY_KEY.test(retryKey) ? retryKey : newRetryKey();
+    if (typeof retryKey === 'string' && !retryKeyFits(retryKey, tool.name, rest)) throw new Error(RETRY_KEY_REFUSED);
+    const key = typeof retryKey === 'string' ? retryKey.toLowerCase() : newRetryKey(tool.name, rest);
     const result = tool.annotations.readOnlyHint
       ? await tool.handler(handlerClient, input as never)
       : await runWithRetryKey(key, () => tool.handler(handlerClient, rest as never));

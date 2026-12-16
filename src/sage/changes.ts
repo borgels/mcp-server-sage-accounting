@@ -2,7 +2,7 @@ import { z } from 'zod/v4';
 import type { UpstreamClient } from './client.js';
 import { idempotencyId } from './retry-key.js';
 import { artefact, getRecord, listAll, resolveLedgerAccount, withoutBankDetails } from './resources.js';
-import { addDays, fromMinor, isSageId, link, text, toMinor, today } from './values.js';
+import { addDays, fromMinor, isSageId, link, money, text, toMinor, today } from './values.js';
 
 export { idempotencyId } from './retry-key.js';
 
@@ -68,7 +68,8 @@ async function businessLineDefaults(
 async function accountTaxRate(client: UpstreamClient, id: string, cache: Map<string, { rate?: string; fixed: boolean }>) {
   const known = cache.get(id);
   if (known) return known;
-  const raw = await getRecord(client, 'ledger_accounts', id, { attributes: 'tax_rate,fixed_tax_rate' }).catch(() => null);
+  // A failed read stops the change: a line is never sent with a rate guessed because the account could not be read.
+  const raw = await getRecord(client, 'ledger_accounts', id, { attributes: 'tax_rate,fixed_tax_rate' });
   const value = { rate: link(raw?.tax_rate)?.id, fixed: raw?.fixed_tax_rate === true };
   cache.set(id, value);
   return value;
@@ -644,16 +645,18 @@ export async function recordContactPayment(
       idempotency_id: idempotencyId(),
     },
   });
+  // The answer is Sage's record, not our input: after a repeat with a retry key it is the payment Sage made first.
   const record = (answer ?? {}) as Record<string, unknown>;
+  const allocated = Array.isArray(record.allocated_artefacts) ? (record.allocated_artefacts as Record<string, unknown>[]) : [];
   return {
     id: String(record.id ?? ''),
     kind: input.kind,
     contact: link(record.contact),
     date: typeof record.date === 'string' ? record.date : null,
-    total: fromMinor(total),
-    currency: currency ?? null,
+    total: money(record.total_amount),
+    currency: link(record.currency)?.id ?? null,
     bankAccount: link(record.bank_account),
-    allocations: allocations.map(allocation => ({ invoiceId: allocation.artefact_id, amount: fromMinor(Math.round(allocation.amount * 100)) })),
+    allocations: allocated.map(allocation => ({ invoiceId: link(allocation.artefact)?.id ?? null, amount: money(allocation.amount) })),
   };
 }
 
@@ -704,12 +707,15 @@ export async function createJournal(
       idempotency_id: idempotencyId(),
     },
   })) as Record<string, unknown> | null;
+  // The answer is Sage's record, not our input: after a repeat with a retry key it is the journal Sage made first.
+  const sageLines = Array.isArray(answer?.journal_lines) ? (answer.journal_lines as Record<string, unknown>[]) : null;
+  const sageDebit = sageLines ? sageLines.reduce((sum, line) => sum + (toMinor(line.debit) ?? 0), 0) : null;
   return {
     id: String(answer?.id ?? ''),
-    reference: text(answer?.reference) ?? input.reference,
-    date: typeof answer?.date === 'string' ? answer.date : (input.date ?? today()),
-    total: fromMinor(debit),
-    lines: lines.length,
+    reference: text(answer?.reference),
+    date: typeof answer?.date === 'string' ? answer.date : null,
+    total: sageDebit === null ? (money(answer?.total) ?? null) : fromMinor(sageDebit),
+    lines: sageLines ? sageLines.length : null,
   };
 }
 
