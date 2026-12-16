@@ -1,11 +1,11 @@
-// The example's batch tools through the gateway (src/batch.ts, src/example/items.ts).
+// The sage's batch tools through the gateway (src/batch.ts, src/sage/items.ts).
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { exampleToolCatalog, MAX_BATCH_ITEMS } from '../src/gateway.js';
+import { sageToolCatalog, MAX_BATCH_ITEMS } from '../src/gateway.js';
 import { BASE, gateway, texts } from './helpers.js';
 
 const originalEnv = { ...process.env };
 beforeEach(() => {
-  process.env.EXAMPLE_ENABLE_WRITES = 'true';
+  process.env.SAGE_ENABLE_WRITES = 'true';
 });
 afterEach(() => {
   process.env = { ...originalEnv };
@@ -17,10 +17,10 @@ describe('batch tools through the gateway', () => {
   });
 
   it('publishes the batch in the catalog, with the fields a host may log per row', () => {
-    const prices = exampleToolCatalog.find(entry => entry.name === 'set_item_prices');
+    const prices = sageToolCatalog.find(entry => entry.name === 'set_item_prices');
     expect(prices?.batch).toEqual({ itemsField: 'items', maxItems: 200, itemLogFields: ['itemId', 'price'] });
-    expect(exampleToolCatalog.find(entry => entry.name === 'create_item')?.batch).toBeUndefined();
-    for (const entry of exampleToolCatalog.filter(e => e.batch)) {
+    expect(sageToolCatalog.find(entry => entry.name === 'create_item')?.batch).toBeUndefined();
+    for (const entry of sageToolCatalog.filter(e => e.batch)) {
       for (const field of entry.batch!.itemLogFields) {
         const items = (entry.inputSchema.properties as Record<string, { items: { properties: Record<string, unknown> } }>).items;
         expect(items?.items.properties, `${entry.name}.${field}`).toHaveProperty(field);

@@ -2,7 +2,7 @@
 // numbers, an error while reading a successful body, failures reported inside a successful body, and a result too
 // deep to serialise naively. Every result must still be valid JSON.
 import { describe, expect, it, vi } from 'vitest';
-import { createExampleGateway } from '../src/gateway.js';
+import { createSageGateway } from '../src/gateway.js';
 import { BASE } from './helpers.js';
 
 const KEY = `tenant"a\\kEy-${'Q7'.repeat(10)}-ZZtop-0123456789`;
@@ -50,7 +50,7 @@ describe('the threat model, through callTool', () => {
   it('redacts a numeric key in numbers (a piece of it only in records), and the result stays valid JSON', async () => {
     const key = '1234567890123456';
     const records: unknown[] = [];
-    const gw = createExampleGateway({ apiKey: key, baseUrl: BASE, fetchImpl: stub(key), maxAttempts: 1, policy: { audit: r => void records.push(r) } });
+    const gw = createSageGateway({ apiKey: key, baseUrl: BASE, fetchImpl: stub(key), maxAttempts: 1, policy: { audit: r => void records.push(r) } });
     const result = await gw.callTool('get_item', { itemId: 'numbers' });
     expect(result.isError).toBeUndefined();
     // The number that is only a piece of the key is passed on as it came.
@@ -63,10 +63,10 @@ describe('the threat model, through callTool', () => {
 
   it('turns an error while reading a successful body into a fixed text, for the host and the audit', async () => {
     const records: unknown[] = [];
-    const gw = createExampleGateway({ apiKey: KEY, baseUrl: BASE, fetchImpl: stub(KEY), maxAttempts: 1, policy: { audit: r => void records.push(r) } });
+    const gw = createSageGateway({ apiKey: KEY, baseUrl: BASE, fetchImpl: stub(KEY), maxAttempts: 1, policy: { audit: r => void records.push(r) } });
     const result = await gw.callTool('get_item', { itemId: 'body-fails' });
     expect(result.isError).toBe(true);
-    expect(result.content[0]?.text).toBe('The Example API response could not be read.');
+    expect(result.content[0]?.text).toBe('The Sage API response could not be read.');
     for (const value of [result, records]) {
       expect(JSON.stringify(value)).not.toContain('Vendor');
       expect(JSON.stringify(value)).not.toContain(JSON.stringify(KEY.slice(0, 5)).slice(1, -1));
@@ -74,20 +74,20 @@ describe('the threat model, through callTool', () => {
   });
 
   it('reduces failures reported inside a successful body to status-only text', async () => {
-    const gw = createExampleGateway({ apiKey: KEY, baseUrl: BASE, fetchImpl: stub(KEY), maxAttempts: 1 });
+    const gw = createSageGateway({ apiKey: KEY, baseUrl: BASE, fetchImpl: stub(KEY), maxAttempts: 1 });
     const result = await gw.callTool('get_item', { itemId: 'nested', includeHistory: true });
     expect(result.structuredContent).toEqual({
       item: {
-        metadata: { status: 401, error: 'Example API request failed with HTTP 401' },
-        failures: [{ status: 403, message: 'Example API request failed with HTTP 403' }, { message: 'Example API request failed.' }],
+        metadata: { status: 401, error: 'Sage API request failed with HTTP 401' },
+        failures: [{ status: 403, message: 'Sage API request failed with HTTP 403' }, { message: 'Sage API request failed.' }],
       },
-      history: { entries: [], failures: [{ status: 500, message: 'Example API request failed with HTTP 500' }] },
+      history: { entries: [], failures: [{ status: 500, message: 'Sage API request failed with HTTP 500' }] },
     });
     expect(JSON.stringify(result)).not.toContain('Vendor');
   });
 
   it('answers a very deep result without exhausting the stack', async () => {
-    const gw = createExampleGateway({ apiKey: KEY, baseUrl: BASE, fetchImpl: stub(KEY), maxAttempts: 1, maxResponseBytes: 1_000_000 });
+    const gw = createSageGateway({ apiKey: KEY, baseUrl: BASE, fetchImpl: stub(KEY), maxAttempts: 1, maxResponseBytes: 1_000_000 });
     const result = await gw.callTool('get_item', { itemId: 'deep' });
     expect(result.isError).toBeUndefined();
     expect(JSON.stringify(result)).toContain('[nested too deep]');
@@ -103,11 +103,11 @@ describe('round 5 of the threat model, through callTool', () => {
 
   it('refuses a key that overlaps the redaction marker, and redacts one that looks like the old marker', async () => {
     for (const apiKey of ['‹redacted›-0123456789', 'my-redacted-value', 'xx-dacted›-yy']) {
-      expect(() => createExampleGateway({ apiKey, baseUrl: BASE }), apiKey).toThrow(/key was refused/);
+      expect(() => createSageGateway({ apiKey, baseUrl: BASE }), apiKey).toThrow(/key was refused/);
     }
     const LOOKALIKE = '[REDACTED]-0123456789';
     const records: unknown[] = [];
-    const gw = createExampleGateway({
+    const gw = createSageGateway({
       apiKey: LOOKALIKE,
       baseUrl: BASE,
       maxAttempts: 1,
@@ -124,7 +124,7 @@ describe('round 5 of the threat model, through callTool', () => {
       metadata: { status: 401, error: 'Vendor diagnostic', message: 'Vendor message', code: 'VENDOR_CODE', detail: { more: 'Vendor' } },
       failures: [{ error: 'Vendor text', hint: 'Vendor hint' }],
     };
-    const gw = createExampleGateway({
+    const gw = createSageGateway({
       apiKey: KEY,
       baseUrl: BASE,
       maxAttempts: 1,
@@ -134,15 +134,15 @@ describe('round 5 of the threat model, through callTool', () => {
     for (const result of [await gw.callTool('get_item', { itemId: 'x' }), await gw.callTool('create_item', { name: 'n' })]) {
       expect(result.isError, JSON.stringify(result.content)).toBeUndefined();
       expect(result.structuredContent).toEqual({
-        metadata: { status: 401, error: 'Example API request failed with HTTP 401' },
-        failures: [{ message: 'Example API request failed.' }],
+        metadata: { status: 401, error: 'Sage API request failed with HTTP 401' },
+        failures: [{ message: 'Sage API request failed.' }],
       });
     }
   });
 
   it('gives our own text when the body of a failed response cannot be read', async () => {
     const records: unknown[] = [];
-    const gw = createExampleGateway({
+    const gw = createSageGateway({
       apiKey: KEY,
       baseUrl: BASE,
       maxAttempts: 1,
@@ -159,7 +159,7 @@ describe('round 5 of the threat model, through callTool', () => {
     });
     const result = await gw.callTool('get_item', { itemId: 'x' });
     expect(result.isError).toBe(true);
-    expect(result.content[0]?.text).toMatch(/^Example API request failed with HTTP 500/);
+    expect(result.content[0]?.text).toMatch(/^Sage API request failed with HTTP 500/);
     expect(JSON.stringify([result, records])).not.toContain('Vendor');
   });
 
@@ -170,7 +170,7 @@ describe('round 5 of the threat model, through callTool', () => {
       return true;
     });
     try {
-      const gw = createExampleGateway({
+      const gw = createSageGateway({
         apiKey: KEY,
         baseUrl: BASE,
         maxAttempts: 1,
@@ -200,10 +200,10 @@ describe('round 6 of the threat model', () => {
   }
 
   it('refuses keys that collide with our own texts, without repeating them', () => {
-    for (const apiKey of ['[nested too deep]-0123456789', 'example-mcp-0123456789', 'EXAMPLE_BASE_URL-0123456789']) {
+    for (const apiKey of ['[nested too deep]-0123456789', 'sage-mcp-0123456789', 'SAGE_BASE_URL-0123456789']) {
       let message = '';
       try {
-        createExampleGateway({ apiKey, baseUrl: BASE });
+        createSageGateway({ apiKey, baseUrl: BASE });
       } catch (error) {
         message = (error as Error).message;
       }
@@ -216,7 +216,7 @@ describe('round 6 of the threat model', () => {
     const HOSTLIKE = 'qz7hn4vb8lw2jx6pz9';
     let message = '';
     try {
-      createExampleGateway({ apiKey: HOSTLIKE, baseUrl: `https://${HOSTLIKE}.vendor.invalid/x?y=${HOSTLIKE}`, policy: {} });
+      createSageGateway({ apiKey: HOSTLIKE, baseUrl: `https://${HOSTLIKE}.vendor.invalid/x?y=${HOSTLIKE}`, policy: {} });
     } catch (error) {
       message = (error as Error).message;
     }
@@ -225,7 +225,7 @@ describe('round 6 of the threat model', () => {
   });
 
   it('reduces failures without an error field, by status or in a failure context', async () => {
-    const gw = createExampleGateway({
+    const gw = createSageGateway({
       apiKey: KEY,
       baseUrl: BASE,
       maxAttempts: 1,
@@ -239,15 +239,15 @@ describe('round 6 of the threat model', () => {
     });
     const result = await gw.callTool('get_item', { itemId: 'x' });
     expect(result.structuredContent).toEqual({
-      failures: [{ status: 403, message: 'Example API request failed with HTTP 403' }],
-      metadata: { status: 401, error: 'Example API request failed with HTTP 401' },
-      errors: [{ message: 'Example API request failed.' }],
+      failures: [{ status: 403, message: 'Sage API request failed with HTTP 403' }],
+      metadata: { status: 401, error: 'Sage API request failed with HTTP 401' },
+      errors: [{ message: 'Sage API request failed.' }],
       rows: [{ status: 200, message: 'kept' }],
     });
   });
 
   it('names a network error code only from the fixed list', async () => {
-    const gw = createExampleGateway({
+    const gw = createSageGateway({
       apiKey: KEY,
       baseUrl: BASE,
       maxAttempts: 1,

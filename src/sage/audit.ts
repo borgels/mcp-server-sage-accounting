@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { accessSync, constants, statSync } from 'node:fs';
 import { appendFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
-import { ExampleHttpError, formatUnknownError, redactDeep, redactSecrets, type Redactor, type SecretRedactor } from '../errors.js';
+import { SageHttpError, formatUnknownError, redactDeep, redactSecrets, type Redactor, type SecretRedactor } from '../errors.js';
 import { STDERR_WITHHELD, withheldAuditRecord } from '../fallbacks.js';
 import { leaksSecret } from '../key-admission.js';
 import { ConfigError, readEnvString } from '../config-env.js';
@@ -33,10 +33,10 @@ export function auditErrorSummary(
   error: unknown,
   redactor?: Redactor,
 ): { httpStatus?: number; message: string } {
-  if (error instanceof ExampleHttpError) {
+  if (error instanceof SageHttpError) {
     return {
       httpStatus: error.status,
-      message: `Example API request failed with HTTP ${error.status}`,
+      message: `Sage API request failed with HTTP ${error.status}`,
     };
   }
   const message = formatUnknownError(error, redactor);
@@ -50,12 +50,12 @@ export function newRequestId(): string {
 }
 
 /**
- * Startup check: when EXAMPLE_AUDIT_LOG is set, its directory must exist and
+ * Startup check: when SAGE_AUDIT_LOG is set, its directory must exist and
  * be writable (and the file, if it exists, writable), so a typo fails at
  * startup rather than refusing every write tool call later.
  */
 export function assertAuditLogWritable(): void {
-  const auditPath = readEnvString('EXAMPLE_AUDIT_LOG');
+  const auditPath = readEnvString('SAGE_AUDIT_LOG');
   if (!auditPath) {
     return;
   }
@@ -63,14 +63,14 @@ export function assertAuditLogWritable(): void {
     const existing = statSync(auditPath, { throwIfNoEntry: false });
     accessSync(existing ? auditPath : dirname(auditPath), constants.W_OK);
   } catch {
-    throw new ConfigError('EXAMPLE_AUDIT_LOG is not writable.');
+    throw new ConfigError('SAGE_AUDIT_LOG is not writable.');
   }
 }
 
 /**
- * Append one JSON line to EXAMPLE_AUDIT_LOG (no-op when unset). Under a
+ * Append one JSON line to SAGE_AUDIT_LOG (no-op when unset). Under a
  * host's InstancePolicy the record goes to the policy's `audit` sink instead
- * (no-op without one), and EXAMPLE_AUDIT_LOG is not read.
+ * (no-op without one), and SAGE_AUDIT_LOG is not read.
  *
  * By default a failing audit sink is reported on stderr and does not change
  * the tool result: after a call has run, surfacing an error would invite a
@@ -85,7 +85,7 @@ export async function writeAuditEvent(
 ): Promise<void> {
   const hosted = currentInstancePolicy();
   const sink = hosted?.audit;
-  const auditPath = hosted ? undefined : readEnvString('EXAMPLE_AUDIT_LOG');
+  const auditPath = hosted ? undefined : readEnvString('SAGE_AUDIT_LOG');
   if (!sink && !auditPath) {
     return;
   }
@@ -127,11 +127,11 @@ export async function writeAuditEvent(
       // Details (path, OS error) go to stderr only, not to the caller.
       const tool = formatUnknownError(event.tool, redactor);
       // The whole line, prefix included, through the redactor and then the sink check.
-      stderrLine(redactSecrets(`[example-mcp] audit log write failed, refusing ${tool}: ${formatUnknownError(error, redactor)}`, redactor));
+      stderrLine(redactSecrets(`[sage-mcp] audit log write failed, refusing ${tool}: ${formatUnknownError(error, redactor)}`, redactor));
       // The error goes back to the caller, so the tool's name in it has whole secrets removed only, as in a result.
       throw new Error(`Audit log is not writable on this instance; ${formatUnknownError(event.tool, own)} was not run.`);
     }
-    stderrLine(redactSecrets(`[example-mcp] audit log write failed: ${formatUnknownError(error, redactor)}`, redactor));
+    stderrLine(redactSecrets(`[sage-mcp] audit log write failed: ${formatUnknownError(error, redactor)}`, redactor));
   }
 }
 

@@ -1,8 +1,8 @@
 import { createServer as createHttpServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { API_KEY_HEADER, ExampleClient } from '../src/example/client.js';
-import { ExampleHttpError, parseRetryAfterMs, redactSecrets, SecretRedactor } from '../src/errors.js';
+import { API_KEY_HEADER, SageClient } from '../src/sage/client.js';
+import { SageHttpError, parseRetryAfterMs, redactSecrets, SecretRedactor } from '../src/errors.js';
 import { USER_AGENT } from '../src/version.js';
 
 const originalEnv = { ...process.env };
@@ -41,11 +41,11 @@ function headersOf(init?: RequestInit): Record<string, string> {
 
 const noSleep = vi.fn(async (_ms: number) => undefined);
 
-function makeClient(fetchImpl: typeof fetch, extra: Partial<ConstructorParameters<typeof ExampleClient>[0]> = {}) {
-  return new ExampleClient({ apiKey: 'k', baseUrl: BASE, fetchImpl, sleep: noSleep, ...extra });
+function makeClient(fetchImpl: typeof fetch, extra: Partial<ConstructorParameters<typeof SageClient>[0]> = {}) {
+  return new SageClient({ apiKey: 'k', baseUrl: BASE, fetchImpl, sleep: noSleep, ...extra });
 }
 
-describe('ExampleClient', () => {
+describe('SageClient', () => {
   it('sends the API key and User-Agent headers and never follows redirects', async () => {
     let seenUrl = '';
     let seenInit: RequestInit | undefined;
@@ -55,7 +55,7 @@ describe('ExampleClient', () => {
       return { id: '1' };
     });
 
-    await new ExampleClient({ apiKey: 'secret-key', baseUrl: `${BASE}/`, fetchImpl }).get('/items/1', { q: 'x' });
+    await new SageClient({ apiKey: 'secret-key', baseUrl: `${BASE}/`, fetchImpl }).get('/items/1', { q: 'x' });
 
     expect(seenUrl).toBe(`${BASE}/items/1?q=x`);
     expect(headersOf(seenInit)[API_KEY_HEADER]).toBe('secret-key');
@@ -65,20 +65,20 @@ describe('ExampleClient', () => {
 
   it('throws before sending anything when the API key or base URL is missing', async () => {
     const fetchImpl = makeFetch(() => ({}));
-    delete process.env.EXAMPLE_API_KEY;
-    delete process.env.EXAMPLE_BASE_URL;
+    delete process.env.SAGE_API_KEY;
+    delete process.env.SAGE_BASE_URL;
 
-    await expect(new ExampleClient({ baseUrl: BASE, fetchImpl }).get('/x')).rejects.toThrow('EXAMPLE_API_KEY');
-    await expect(new ExampleClient({ apiKey: 'k', fetchImpl }).get('/x')).rejects.toThrow('EXAMPLE_BASE_URL');
+    await expect(new SageClient({ baseUrl: BASE, fetchImpl }).get('/x')).rejects.toThrow('SAGE_API_KEY');
+    await expect(new SageClient({ apiKey: 'k', fetchImpl }).get('/x')).rejects.toThrow('SAGE_BASE_URL');
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
   it('refuses unsafe base URLs without echoing credentials', () => {
-    expect(() => new ExampleClient({ apiKey: 'k', baseUrl: 'http://api.vendor.test' })).toThrow('https://');
-    expect(() => new ExampleClient({ apiKey: 'k', baseUrl: 'not a url' })).toThrow('not a valid URL');
-    expect(() => new ExampleClient({ apiKey: 'k', baseUrl: 'http://127.0.0.1:8080/api' })).not.toThrow();
-    expect(() => new ExampleClient({ apiKey: 'k', baseUrl: 'http://localhost:8080/api' })).not.toThrow();
-    expect(() => new ExampleClient({ apiKey: 'k', baseUrl: 'http://[::1]:8080/api' })).not.toThrow();
+    expect(() => new SageClient({ apiKey: 'k', baseUrl: 'http://api.vendor.test' })).toThrow('https://');
+    expect(() => new SageClient({ apiKey: 'k', baseUrl: 'not a url' })).toThrow('not a valid URL');
+    expect(() => new SageClient({ apiKey: 'k', baseUrl: 'http://127.0.0.1:8080/api' })).not.toThrow();
+    expect(() => new SageClient({ apiKey: 'k', baseUrl: 'http://localhost:8080/api' })).not.toThrow();
+    expect(() => new SageClient({ apiKey: 'k', baseUrl: 'http://[::1]:8080/api' })).not.toThrow();
 
     for (const baseUrl of [
       'https://user:hunter2@api.vendor.test/v1',
@@ -87,7 +87,7 @@ describe('ExampleClient', () => {
     ]) {
       let message = '';
       try {
-        new ExampleClient({ apiKey: 'k', baseUrl });
+        new SageClient({ apiKey: 'k', baseUrl });
       } catch (error) {
         message = (error as Error).message;
       }
@@ -97,24 +97,24 @@ describe('ExampleClient', () => {
   });
 
   it('validates numeric environment variables and options instead of producing NaN', () => {
-    process.env.EXAMPLE_TIMEOUT_MS = '30s';
-    expect(() => new ExampleClient({ apiKey: 'k' })).toThrow('EXAMPLE_TIMEOUT_MS');
-    process.env.EXAMPLE_TIMEOUT_MS = '3000000000';
-    expect(() => new ExampleClient({ apiKey: 'k' })).toThrow('EXAMPLE_TIMEOUT_MS');
-    delete process.env.EXAMPLE_TIMEOUT_MS;
-    process.env.EXAMPLE_MAX_CONCURRENCY = 'many';
-    expect(() => new ExampleClient({ apiKey: 'k' })).toThrow('EXAMPLE_MAX_CONCURRENCY');
-    delete process.env.EXAMPLE_MAX_CONCURRENCY;
-    process.env.EXAMPLE_MAX_RESPONSE_BYTES = '10MB';
-    expect(() => new ExampleClient({ apiKey: 'k' })).toThrow('EXAMPLE_MAX_RESPONSE_BYTES');
-    delete process.env.EXAMPLE_MAX_RESPONSE_BYTES;
-    process.env.EXAMPLE_ALLOW_CUSTOM_BASE_URL = 'perhaps';
-    expect(() => new ExampleClient({ apiKey: 'k', baseUrl: BASE })).toThrow('EXAMPLE_ALLOW_CUSTOM_BASE_URL');
+    process.env.SAGE_TIMEOUT_MS = '30s';
+    expect(() => new SageClient({ apiKey: 'k' })).toThrow('SAGE_TIMEOUT_MS');
+    process.env.SAGE_TIMEOUT_MS = '3000000000';
+    expect(() => new SageClient({ apiKey: 'k' })).toThrow('SAGE_TIMEOUT_MS');
+    delete process.env.SAGE_TIMEOUT_MS;
+    process.env.SAGE_MAX_CONCURRENCY = 'many';
+    expect(() => new SageClient({ apiKey: 'k' })).toThrow('SAGE_MAX_CONCURRENCY');
+    delete process.env.SAGE_MAX_CONCURRENCY;
+    process.env.SAGE_MAX_RESPONSE_BYTES = '10MB';
+    expect(() => new SageClient({ apiKey: 'k' })).toThrow('SAGE_MAX_RESPONSE_BYTES');
+    delete process.env.SAGE_MAX_RESPONSE_BYTES;
+    process.env.SAGE_ALLOW_CUSTOM_BASE_URL = 'perhaps';
+    expect(() => new SageClient({ apiKey: 'k', baseUrl: BASE })).toThrow('SAGE_ALLOW_CUSTOM_BASE_URL');
 
-    expect(() => new ExampleClient({ apiKey: 'k', maxConcurrency: 0 })).toThrow('maxConcurrency');
-    expect(() => new ExampleClient({ apiKey: 'k', maxConcurrency: Number.NaN })).toThrow('maxConcurrency');
-    expect(() => new ExampleClient({ apiKey: 'k', timeoutMs: 2 ** 31 })).toThrow('timeoutMs');
-    expect(() => new ExampleClient({ apiKey: 'k', maxAttempts: 0 })).toThrow('maxAttempts');
+    expect(() => new SageClient({ apiKey: 'k', maxConcurrency: 0 })).toThrow('maxConcurrency');
+    expect(() => new SageClient({ apiKey: 'k', maxConcurrency: Number.NaN })).toThrow('maxConcurrency');
+    expect(() => new SageClient({ apiKey: 'k', timeoutMs: 2 ** 31 })).toThrow('timeoutMs');
+    expect(() => new SageClient({ apiKey: 'k', maxAttempts: 0 })).toThrow('maxAttempts');
   });
 });
 
@@ -123,10 +123,10 @@ describe('error handling', () => {
     const fetchImpl = makeFetch(() => jsonResponse({ code: 'invalid_key', message: 'Unrecognized key' }, 401));
     const error = await makeClient(fetchImpl).get('/x').catch((e: unknown) => e);
 
-    expect(error).toBeInstanceOf(ExampleHttpError);
-    expect((error as ExampleHttpError).status).toBe(401);
+    expect(error).toBeInstanceOf(SageHttpError);
+    expect((error as SageHttpError).status).toBe(401);
     expect((error as Error).message).toContain('HTTP 401');
-    expect((error as Error).message).toContain('EXAMPLE_API_KEY');
+    expect((error as Error).message).toContain('SAGE_API_KEY');
     expect((error as Error).message).not.toContain('Unrecognized key');
     expect((error as Error).message).not.toContain('invalid_key');
   });
@@ -136,8 +136,8 @@ describe('error handling', () => {
     const fetchImpl = makeFetch(() => new Response(html, { status: 502, headers: { 'content-type': 'text/html' } }));
     const error = (await makeClient(fetchImpl, { maxAttempts: 1 })
       .get('/x')
-      .catch((e: unknown) => e)) as ExampleHttpError;
-    expect(error.message).toBe('Example API request failed with HTTP 502');
+      .catch((e: unknown) => e)) as SageHttpError;
+    expect(error.message).toBe('Sage API request failed with HTTP 502');
   });
 
   it('reads at most 64 KB of an error body', async () => {
@@ -156,8 +156,8 @@ describe('error handling', () => {
     );
     const error = (await makeClient(fetchImpl)
       .get('/x')
-      .catch((e: unknown) => e)) as ExampleHttpError;
-    expect(error).toBeInstanceOf(ExampleHttpError);
+      .catch((e: unknown) => e)) as SageHttpError;
+    expect(error).toBeInstanceOf(SageHttpError);
     expect(pulled).toBeLessThan(10);
     expect(error.message.length).toBeLessThan(700);
   });
@@ -165,7 +165,7 @@ describe('error handling', () => {
   it('redacts the configured API key wherever it appears, before truncating', async () => {
     const apiKey = 'live-key-0123456789abcdef';
     const respond = (body: string, type = 'text/plain') =>
-      new ExampleClient({
+      new SageClient({
         apiKey,
         baseUrl: BASE,
         fetchImpl: makeFetch(() => new Response(body, { status: 400, headers: { 'content-type': type } })),
@@ -173,23 +173,23 @@ describe('error handling', () => {
 
     const echoed = (await respond(`proxy error: ${apiKey} and ${encodeURIComponent(apiKey)}`)
       .get('/x')
-      .catch((e: unknown) => e)) as ExampleHttpError;
+      .catch((e: unknown) => e)) as SageHttpError;
     expect(echoed.message).not.toContain(apiKey);
     expect(echoed.message).not.toContain('proxy error');
 
     const boundary = (await respond(`${'x'.repeat(490)}${apiKey}`)
       .get('/x')
-      .catch((e: unknown) => e)) as ExampleHttpError;
+      .catch((e: unknown) => e)) as SageHttpError;
     expect(boundary.message).not.toContain(apiKey.slice(0, 6));
 
     const nested = (await respond(JSON.stringify({ message: 'bad', nested: { echo: apiKey } }), 'application/json')
       .get('/x')
-      .catch((e: unknown) => e)) as ExampleHttpError;
+      .catch((e: unknown) => e)) as SageHttpError;
     expect(JSON.stringify(nested)).not.toContain(apiKey);
 
     expect(redactSecrets('X-API-KEY: abc123')).not.toContain('abc123');
     expect(redactSecrets('Authorization: Bearer abc123')).not.toContain('abc123');
-    expect(redactSecrets('EXAMPLE_API_KEY=abc123')).not.toContain('abc123');
+    expect(redactSecrets('SAGE_API_KEY=abc123')).not.toContain('abc123');
   });
 
   it('redacts the configured key header by name', () => {
@@ -219,7 +219,7 @@ describe('error handling', () => {
     const fetchImpl = makeFetch(() => jsonResponse({}, 400));
     const error = (await makeClient(fetchImpl)
       .get('/items', { cursor: 'secret-cursor' })
-      .catch((e: unknown) => e)) as ExampleHttpError;
+      .catch((e: unknown) => e)) as SageHttpError;
     expect(error.url).toBe(`${BASE}/items`);
     expect(error.message).not.toContain('secret-cursor');
   });
@@ -243,7 +243,7 @@ describe('error handling', () => {
     const message = await makeClient(fetchImpl, { maxAttempts: 1 })
       .get('/x')
       .catch((e: Error) => e.message);
-    expect(message).toMatch(/Network error calling the Example API \(GET\) \(ENOTFOUND\)\./);
+    expect(message).toMatch(/Network error calling the Sage API \(GET\) \(ENOTFOUND\)\./);
     expect(message).not.toMatch(/odd|getaddrinfo/);
   });
 
@@ -282,7 +282,7 @@ describe('redirects', () => {
       .get('/items')
       .catch((e: Error) => e.message);
     expect(message).toContain('redirect (HTTP 302) for GET');
-    expect(message).toContain('EXAMPLE_BASE_URL');
+    expect(message).toContain('SAGE_BASE_URL');
     // The Location is the vendor's text: never quoted.
     expect(message).not.toContain('other.vendor.test');
     await expect(makeClient(fetchImpl).post('/items', {})).rejects.toThrow(/redirect/);
@@ -318,9 +318,9 @@ describe('retries and concurrency', () => {
     const sleep = vi.fn(async (_ms: number) => undefined);
     const error = (await makeClient(fetchImpl, { sleep })
       .get('/x')
-      .catch((e: unknown) => e)) as ExampleHttpError;
+      .catch((e: unknown) => e)) as SageHttpError;
 
-    expect(error).toBeInstanceOf(ExampleHttpError);
+    expect(error).toBeInstanceOf(SageHttpError);
     expect(error.message).toContain('retry-after=3600s');
     expect(fetchImpl).toHaveBeenCalledTimes(1);
     expect(sleep).not.toHaveBeenCalled();
@@ -348,8 +348,8 @@ describe('retries and concurrency', () => {
   it('never retries POST or PATCH', async () => {
     const fetchImpl = makeFetch(() => jsonResponse({}, 503));
     const client = makeClient(fetchImpl);
-    await expect(client.post('/x', {})).rejects.toBeInstanceOf(ExampleHttpError);
-    await expect(client.patch('/x', {})).rejects.toBeInstanceOf(ExampleHttpError);
+    await expect(client.post('/x', {})).rejects.toBeInstanceOf(SageHttpError);
+    await expect(client.patch('/x', {})).rejects.toBeInstanceOf(SageHttpError);
     expect(fetchImpl).toHaveBeenCalledTimes(2);
 
     const failing = makeFetch(() => {
@@ -373,7 +373,7 @@ describe('retries and concurrency', () => {
     });
     const client = makeClient(fetchImpl, { maxConcurrency: 1 });
     await expect(client.get('/x')).rejects.toThrow('timed out');
-    await expect(client.get('/x')).rejects.toBeInstanceOf(ExampleHttpError);
+    await expect(client.get('/x')).rejects.toBeInstanceOf(SageHttpError);
     await expect(client.get('/x')).resolves.toEqual({ ok: true });
   });
 
@@ -419,7 +419,7 @@ describe('against a local upstream (real sockets)', () => {
       }
       res.writeHead(302, { location: `${base}/items/1` }).end();
     });
-    const client = new ExampleClient({ apiKey: 'local-key-123456', baseUrl: base });
+    const client = new SageClient({ apiKey: 'local-key-123456', baseUrl: base });
 
     await expect(client.get('/items/1')).resolves.toEqual({ id: '1' });
     await expect(client.get('/moved')).rejects.toThrow('redirects are not followed');
@@ -433,7 +433,7 @@ describe('against a local upstream (real sockets)', () => {
     const base = await startUpstream(() => {
       // never answers
     });
-    const client = new ExampleClient({ apiKey: 'k', baseUrl: base, timeoutMs: 100, maxAttempts: 1 });
+    const client = new SageClient({ apiKey: 'k', baseUrl: base, timeoutMs: 100, maxAttempts: 1 });
     await expect(client.get('/slow')).rejects.toThrow(/timed out after 100 ms/);
     upstream?.closeAllConnections();
   });

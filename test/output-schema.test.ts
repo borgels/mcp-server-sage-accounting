@@ -2,16 +2,16 @@
 // MCP server and in the gateway catalog, and returns its data as structuredContent in that form. An answer that does
 // not fit is never refused: it goes on as text only.
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { exampleGatewayTools, exampleToolCatalog } from '../src/gateway.js';
-import { decimalString, isoDate } from '../src/example/invoices.js';
-import { EXAMPLE_TOOLS, mcpToolResult, OUTPUT_NOT_IN_FORM_NOTE } from '../src/tools/example.js';
+import { sageGatewayTools, sageToolCatalog } from '../src/gateway.js';
+import { decimalString, isoDate } from '../src/sage/invoices.js';
+import { SAGE_TOOLS, mcpToolResult, OUTPUT_NOT_IN_FORM_NOTE } from '../src/tools/sage.js';
 import { BASE, connect, gateway, texts } from './helpers.js';
 
 const originalEnv = { ...process.env };
 
 beforeEach(() => {
   for (const name of Object.keys(process.env)) {
-    if (name.startsWith('EXAMPLE_')) delete process.env[name];
+    if (name.startsWith('SAGE_')) delete process.env[name];
   }
 });
 
@@ -33,16 +33,16 @@ const ROUTES = { [`GET ${BASE}/invoices/9001`]: { body: INVOICE } };
 
 describe('the form', () => {
   it('is declared as an object schema on the tools that have one, without format or $schema', () => {
-    const invoice = exampleGatewayTools.find(t => t.name === 'get_invoice')!;
+    const invoice = sageGatewayTools.find(t => t.name === 'get_invoice')!;
     expect(invoice.outputSchema?.type).toBe('object');
     expect(invoice.outputSchema?.additionalProperties).toBe(false);
     expect(JSON.stringify(invoice.outputSchema)).not.toMatch(/"format"|\$schema/);
-    expect(exampleGatewayTools.find(t => t.name === 'get_item')).not.toHaveProperty('outputSchema');
-    expect(exampleToolCatalog.find(t => t.name === 'get_invoice')?.outputSchema).toEqual(invoice.outputSchema);
+    expect(sageGatewayTools.find(t => t.name === 'get_item')).not.toHaveProperty('outputSchema');
+    expect(sageToolCatalog.find(t => t.name === 'get_invoice')?.outputSchema).toEqual(invoice.outputSchema);
   });
 
   it('has an object root on every tool that declares one', () => {
-    for (const tool of exampleGatewayTools.filter(t => t.outputSchema)) expect(tool.outputSchema?.type, tool.name).toBe('object');
+    for (const tool of sageGatewayTools.filter(t => t.outputSchema)) expect(tool.outputSchema?.type, tool.name).toBe('object');
   });
 
   it('writes amounts as decimal strings without a float, and dates as ISO dates', () => {
@@ -65,7 +65,7 @@ describe('the gateway', () => {
     const result = await gw.callTool('get_invoice', { invoiceId: '9001' });
     expect(result.isError).toBeUndefined();
     expect(result.structuredContent).toEqual(IN_FORM);
-    const tool = EXAMPLE_TOOLS.find(t => t.name === 'example_get_invoice')!;
+    const tool = SAGE_TOOLS.find(t => t.name === 'sage_get_invoice')!;
     expect(tool.outputSchema!.safeParse(result.structuredContent).success).toBe(true);
     expect(texts(result)[0]).toContain(JSON.stringify(IN_FORM));
   });
@@ -81,16 +81,16 @@ describe('the MCP server', () => {
   it('lists the form and returns structuredContent the SDK client checks against it', async () => {
     const { mcpClient } = await connect(ROUTES);
     const { tools } = await mcpClient.listTools();
-    expect(tools.find(t => t.name === 'example_get_invoice')?.outputSchema?.type).toBe('object');
-    expect(tools.find(t => t.name === 'example_get_item')?.outputSchema).toBeUndefined();
-    const result = await mcpClient.callTool({ name: 'example_get_invoice', arguments: { invoiceId: '9001' } });
+    expect(tools.find(t => t.name === 'sage_get_invoice')?.outputSchema?.type).toBe('object');
+    expect(tools.find(t => t.name === 'sage_get_item')?.outputSchema).toBeUndefined();
+    const result = await mcpClient.callTool({ name: 'sage_get_invoice', arguments: { invoiceId: '9001' } });
     expect(result.isError).toBeFalsy();
     expect(result.structuredContent).toEqual(IN_FORM);
     expect(texts(result)[0]).toBe(JSON.stringify(IN_FORM));
   });
 
   it('passes an answer that does not fit on as text only, never refused', () => {
-    const tool = EXAMPLE_TOOLS.find(t => t.name === 'example_get_invoice')!;
+    const tool = SAGE_TOOLS.find(t => t.name === 'sage_get_invoice')!;
     const wrong = { ...IN_FORM, total: 12400.5 };
     const result = mcpToolResult(tool, wrong);
     expect(result).not.toHaveProperty('structuredContent');
@@ -100,7 +100,7 @@ describe('the MCP server', () => {
   });
 
   it('leaves a tool without a form as it was: text only', () => {
-    const tool = EXAMPLE_TOOLS.find(t => t.name === 'example_get_item')!;
+    const tool = SAGE_TOOLS.find(t => t.name === 'sage_get_item')!;
     expect(mcpToolResult(tool, { id: 'i1' })).not.toHaveProperty('structuredContent');
   });
 });

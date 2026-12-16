@@ -7,8 +7,8 @@ import type { ActAs } from '../act-as.js';
  * Server-side guards that apply to every tool call, whether it arrives over
  * MCP or through the embeddable gateway entry point.
  *
- * - Write tools are opt-in per instance (EXAMPLE_ENABLE_WRITES=true).
- * - EXAMPLE_DISABLED_TOOLS turns individual tools off; they are not even
+ * - Write tools are opt-in per instance (SAGE_ENABLE_WRITES=true).
+ * - SAGE_DISABLED_TOOLS turns individual tools off; they are not even
  *   registered.
  *
  * The template has no input allowlists. A server that adds one (account or
@@ -39,7 +39,7 @@ export interface InstancePolicy {
   disabledTools?: readonly string[];
   /**
    * Receives every audit record of this instance's calls, instead of
-   * EXAMPLE_AUDIT_LOG. Without it the instance writes no audit records. A
+   * SAGE_AUDIT_LOG. Without it the instance writes no audit records. A
    * write tool runs only if its start record was accepted, so a sink that
    * throws refuses the write.
    */
@@ -132,14 +132,14 @@ export interface PolicyDecision {
   reason: string;
 }
 
-export const TOOL_PREFIX = 'example_';
+export const TOOL_PREFIX = 'sage_';
 
 export function writesEnabled(): boolean {
   const hosted = currentInstancePolicy();
   if (hosted) {
     return hosted.enableWrites;
   }
-  return readEnvBoolean('EXAMPLE_ENABLE_WRITES', false);
+  return readEnvBoolean('SAGE_ENABLE_WRITES', false);
 }
 
 /** Tool names are accepted with or without the prefix, case-insensitively. */
@@ -153,7 +153,7 @@ function disabledTools(): ReadonlySet<string> {
   if (hosted) {
     return hosted.disabledTools;
   }
-  return new Set(readEnvList('EXAMPLE_DISABLED_TOOLS').map(canonicalToolName));
+  return new Set(readEnvList('SAGE_DISABLED_TOOLS').map(canonicalToolName));
 }
 
 export function isToolDisabled(toolName: string): boolean {
@@ -162,7 +162,7 @@ export function isToolDisabled(toolName: string): boolean {
 
 /**
  * Validate the policy environment once at startup: boolean switches must be
- * valid and EXAMPLE_DISABLED_TOOLS may only name known tools, so a typo
+ * valid and SAGE_DISABLED_TOOLS may only name known tools, so a typo
  * cannot silently leave a tool enabled.
  */
 export function validatePolicyConfig(knownTools: readonly string[]): void {
@@ -171,13 +171,13 @@ export function validatePolicyConfig(knownTools: readonly string[]): void {
   const unknown = [...disabledTools()].filter(name => !known.has(name));
   if (unknown.length > 0) {
     // The names are not quoted: a configuration value is never echoed, not even shortened.
-    throw new ConfigError(`EXAMPLE_DISABLED_TOOLS names ${unknown.length} unknown tool(s).`);
+    throw new ConfigError(`SAGE_DISABLED_TOOLS names ${unknown.length} unknown tool(s).`);
   }
 }
 
 export function checkToolPolicy(toolName: string, readOnly: boolean): PolicyDecision {
   if (isToolDisabled(toolName)) {
-    const source = currentInstancePolicy() ? 'by the embedding host' : '(EXAMPLE_DISABLED_TOOLS)';
+    const source = currentInstancePolicy() ? 'by the embedding host' : '(SAGE_DISABLED_TOOLS)';
     return { allowed: false, reason: `tool is disabled on this instance ${source}: ${toolName}` };
   }
   if (readOnly) {
@@ -190,7 +190,7 @@ export function checkToolPolicy(toolName: string, readOnly: boolean): PolicyDeci
         `write tool is disabled on this instance: ${toolName}. ` +
         (currentInstancePolicy()
           ? 'The embedding host has not enabled writes for this instance.'
-          : 'Set EXAMPLE_ENABLE_WRITES=true in the server environment to allow write tools.'),
+          : 'Set SAGE_ENABLE_WRITES=true in the server environment to allow write tools.'),
     };
   }
   return { allowed: true, reason: 'write tool (writes enabled on this instance)' };

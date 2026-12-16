@@ -21,7 +21,7 @@ const DECIMAL = /^-?\d+\.\d{2}$/;
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 const CURRENCY = /^[A-Z]{3}$/;
 
-/** The answer of example_get_invoice. Strict: a field the handler does not map is a bug, not data. */
+/** The answer of sage_get_invoice. Strict: a field the handler does not map is a bug, not data. */
 export const invoiceOutputShape = {
   id: z.string().describe('Invoice id.'),
   number: z.string().nullable().describe('Invoice number as shown on the invoice.'),

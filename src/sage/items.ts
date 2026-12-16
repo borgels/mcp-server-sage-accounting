@@ -66,7 +66,7 @@ export async function createItems(
   });
 }
 
-/** One row of example_set_item_prices. */
+/** One row of sage_set_item_prices. */
 export const itemPriceRow = z.strictObject({
   itemId: z.string().trim().min(1).max(200).describe('Item id.'),
   price: z
@@ -75,7 +75,7 @@ export const itemPriceRow = z.strictObject({
     .describe('New price excluding VAT, as a decimal string with two decimals ("149.00").'),
 });
 
-/** The example API's batch endpoint takes at most this many rows per request. */
+/** The sage API's batch endpoint takes at most this many rows per request. */
 export const PRICE_BATCH_CHUNK = 100;
 
 const NO_ROW_OUTCOME = "The system's answer did not give this row's outcome; it may have been carried out.";
@@ -112,7 +112,7 @@ function rowAnswer(value: unknown): BatchRowAnswer {
   const { status, item } = value as { status?: unknown; item?: unknown };
   if (typeof status !== 'number' || !Number.isInteger(status)) return { status: 'unknown', reason: NO_ROW_OUTCOME };
   if (status >= 200 && status < 300) return { status: 'ok', result: nestedFailuresAsStatus(item ?? null) };
-  const reason = `Example API refused the row with HTTP ${status}`;
+  const reason = `Sage API refused the row with HTTP ${status}`;
   if (status >= 400 && status < 500 && status !== 408) return { status: 'failed', reason, httpStatus: status };
-  return { status: 'unknown', reason: `Example API answered the row with HTTP ${status}; it may have been carried out`, httpStatus: status };
+  return { status: 'unknown', reason: `Sage API answered the row with HTTP ${status}; it may have been carried out`, httpStatus: status };
 }

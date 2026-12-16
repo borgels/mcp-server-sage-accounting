@@ -23,7 +23,7 @@
 - Every tool has `functions` (`[]` for a read tool and for a write tool that
   carries out none), on the tool definition, in the gateway catalog and on
   `gateway.tools`, so a host can warn about segregation of duties.
-- `exampleServerInfo` in `./gateway`: `functionsVersion` (the list the tools
+- `sageServerInfo` in `./gateway`: `functionsVersion` (the list the tools
   are labelled against) and `vendorApi` (the vendor's API version, when known).
 - The conformance test checks the labels with `functionLabelProblems` once a
   server publishes its server info: a tool without `functions`, an unknown or
@@ -48,8 +48,8 @@
   itemLogFields }` on a batch tool, so a host can log every row before the call
   and its outcome after it. `MAX_BATCH_ITEMS` and the outcome types are exported
   from `./gateway`.
-- New example tools `example_create_items` (one request per row) and
-  `example_set_item_prices` (the API's batch endpoint, 100 rows per request).
+- New sage tools `sage_create_items` (one request per row) and
+  `sage_set_item_prices` (the API's batch endpoint, 100 rows per request).
 - The audit start record of a batch has the number of rows, and its finish
   record the counts per outcome.
 - `scripts/sync-shared.mjs` copies `src/batch.ts` and `test/batch.test.ts`.
@@ -82,12 +82,12 @@
   Schema with an object root, `format` dropped), and a successful call returns
   its data as `structuredContent` in that form. Over MCP an answer that does
   not fit is never refused: it goes on as text only behind a note that the
-  call succeeded, marked as an error for the protocol only. New example tool
-  `example_get_invoice` shows the conventions (amounts as decimal strings with
+  call succeeded, marked as an error for the protocol only. New sage tool
+  `sage_get_invoice` shows the conventions (amounts as decimal strings with
   two decimals and an ISO 4217 code, `null` rather than rounded, integers in
   minor units for other currencies; dates ISO 8601, `null` for a value not
   given), in
-  `src/example/invoices.ts`, with tests in `test/output-schema.test.ts`.
+  `src/sage/invoices.ts`, with tests in `test/output-schema.test.ts`.
 
 ## 0.4.0
 
@@ -211,7 +211,7 @@
 - `nestedFailureText(error)` for failures kept inside an otherwise returned
   result (the HTTP status or a fixed text), used by `get_item` with the new
   `includeHistory`.
-- No upstream text in errors: `ExampleHttpError` keeps only the status, our
+- No upstream text in errors: `SageHttpError` keeps only the status, our
   hint and a parsed Retry-After (the body is discarded unread; `payload` and
   `errorCode` are gone), a redirect error does not quote the `Location`, a
   network error names only a system error code, and audit records carry no
@@ -220,39 +220,39 @@
   it of 6 characters or more. Configuration errors no longer quote the
   rejected value.
 
-- `./gateway`: `createExampleGateway` takes `policy` (`enableWrites`,
+- `./gateway`: `createSageGateway` takes `policy` (`enableWrites`,
   `disabledTools`, `audit` sink). An instance with a host policy reads no
-  policy or audit variable from the environment (`EXAMPLE_ENABLE_WRITES`,
-  `EXAMPLE_DISABLED_TOOLS`, `EXAMPLE_AUDIT_LOG`,
-  `EXAMPLE_ALLOW_CUSTOM_BASE_URL`), so tenants in one process can have
+  policy or audit variable from the environment (`SAGE_ENABLE_WRITES`,
+  `SAGE_DISABLED_TOOLS`, `SAGE_AUDIT_LOG`,
+  `SAGE_ALLOW_CUSTOM_BASE_URL`), so tenants in one process can have
   different settings. Without `policy` nothing changes.
 - `./gateway`: every gateway call runs in a call scope of its own (policy or
   environment, sink, redactor), so a call made from inside another
   instance's call (from its audit sink or its fetch) never inherits that
   instance's policy, sink or redactor.
-- `createExampleGateway` refuses an `apiKey` shorter than 8 characters,
+- `createSageGateway` refuses an `apiKey` shorter than 8 characters,
   the shortest secret the redactor protects.
 - Audit records are redacted as a whole with the instance's redactor before
   they reach the sink or the log file: tool name, input field names, caller,
   request id and reason, refusals included. Text is redacted before it is
   cut short, so no part of a key survives a cut.
-- `exampleToolCatalog` entries carry `broad`, the mark for a tool that can
+- `sageToolCatalog` entries carry `broad`, the mark for a tool that can
   read more than its name says. A tool declares it in the tool table
   (`broad: true`); it defaults to false. Hosts that grant tools per role read
   it from the catalog instead of setting it by hand.
-- `./gateway`: `createExampleGateway` requires `apiKey` and `baseUrl` and no
-  longer falls back to `EXAMPLE_API_KEY` and `EXAMPLE_BASE_URL`; a missing
+- `./gateway`: `createSageGateway` requires `apiKey` and `baseUrl` and no
+  longer falls back to `SAGE_API_KEY` and `SAGE_BASE_URL`; a missing
   value throws when the gateway is created. The stdio and HTTP transports
   still read the environment. Behaviour change for embedders.
 - Secret redaction is per client instance (`SecretRedactor`) instead of a
   process-wide registry, so gateways for different tenants in one process
   never share or retain each other's keys.
-- `./gateway` exports `exampleToolCatalog`, a frozen, typed catalog of every
+- `./gateway` exports `sageToolCatalog`, a frozen, typed catalog of every
   tool with its schema, risk level and the upstream requests it may make,
-  generated from the shared tool table, and the `ExampleGateway` type.
+  generated from the shared tool table, and the `SageGateway` type.
 
 ## 0.1.0
 
-- Initial version: `example_get_item` (read) and `example_create_item`
-  (write, disabled unless `EXAMPLE_ENABLE_WRITES=true`), stdio and
+- Initial version: `sage_get_item` (read) and `sage_create_item`
+  (write, disabled unless `SAGE_ENABLE_WRITES=true`), stdio and
   streamable HTTP transports, `./gateway` export, JSONL audit log.

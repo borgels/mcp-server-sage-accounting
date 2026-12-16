@@ -19,7 +19,7 @@ const { BASE, gateway, texts } = await import('./helpers.js');
 
 const originalEnv = { ...process.env };
 beforeEach(() => {
-  process.env.EXAMPLE_ENABLE_WRITES = 'true';
+  process.env.SAGE_ENABLE_WRITES = 'true';
 });
 afterEach(() => {
   process.env = { ...originalEnv };

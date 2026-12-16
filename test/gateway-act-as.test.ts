@@ -3,17 +3,17 @@
 // email is never written to the audit or put in a result.
 import { describe, expect, it, vi } from 'vitest';
 import { ActAsRefusedError, normaliseActAs } from '../src/act-as.js';
-import { currentActAs } from '../src/example/policy.js';
-import { createExampleGateway } from '../src/gateway.js';
+import { currentActAs } from '../src/sage/policy.js';
+import { createSageGateway } from '../src/gateway.js';
 import { BASE } from './helpers.js';
 
 const KEY = 'Zq7pX2vK9mWb4TnR8yLc3HdJ6fGs1QeU';
-const EMAIL = 'Mette.Hansen@Demobyg.example';
+const EMAIL = 'Mette.Hansen@Demobyg.sage';
 
 /** What create_item's handler throws instead of calling the API, as a server's handler does when it finds no user. */
 const handler = vi.hoisted(() => ({ refuse: undefined as Error | undefined }));
-vi.mock('../src/example/items.js', async original => {
-  const actual = await original<typeof import('../src/example/items.js')>();
+vi.mock('../src/sage/items.js', async original => {
+  const actual = await original<typeof import('../src/sage/items.js')>();
   return {
     ...actual,
     createItem: (...args: Parameters<typeof actual.createItem>) => {
@@ -35,7 +35,7 @@ function gateway(refuse?: ActAsRefusedError) {
     seen.push(currentActAs()?.email);
     return json({ id: 'i1', name: 'n' });
   };
-  const gw = createExampleGateway({
+  const gw = createSageGateway({
     apiKey: KEY,
     baseUrl: BASE,
     fetchImpl,
@@ -53,7 +53,7 @@ describe('normaliseActAs', () => {
   });
 
   it('refuses anything that is not one', () => {
-    for (const value of [{ email: 'a..b@example.test' }, { email: '.a@example.test' }, { email: 'a.@example.test' }, { email: `${'a'.repeat(65)}@example.test` }, null, 'x@y.dk', { email: 'no-at-sign' }, { email: 'a\u0000b@example.test' }, { email: 'a b@example.test' }, { email: EMAIL, name: null }, { email: 'a@b' }, { email: 7 }, { email: EMAIL, name: '' }, { email: EMAIL, name: 'a\nb' }, [EMAIL]]) {
+    for (const value of [{ email: 'a..b@sage.test' }, { email: '.a@sage.test' }, { email: 'a.@sage.test' }, { email: `${'a'.repeat(65)}@sage.test` }, null, 'x@y.dk', { email: 'no-at-sign' }, { email: 'a\u0000b@sage.test' }, { email: 'a b@sage.test' }, { email: EMAIL, name: null }, { email: 'a@b' }, { email: 7 }, { email: EMAIL, name: '' }, { email: EMAIL, name: 'a\nb' }, [EMAIL]]) {
       expect(() => normaliseActAs(value), JSON.stringify(value)).toThrow(ActAsRefusedError);
     }
   });
@@ -78,7 +78,7 @@ describe('a gateway call with actAs', () => {
   });
 
   it('refuses a malformed person before anything is sent, null included', async () => {
-    for (const actAs of [{ email: 'not an email' }, null, { email: 'a\u0000b@example.test' }]) {
+    for (const actAs of [{ email: 'not an email' }, null, { email: 'a\u0000b@sage.test' }]) {
       const { gw, seen } = gateway();
       const result = await gw.callTool('create_item', { name: 'n' }, { caller: 'p1', actAs: actAs as never });
       expect(result, JSON.stringify(actAs)).toMatchObject({ isError: true, actAsRefused: 'invalid' });
@@ -89,11 +89,11 @@ describe('a gateway call with actAs', () => {
   it('keeps the person of each call to that call when calls run at the same time', async () => {
     const { gw, seen } = gateway();
     await Promise.all([
-      gw.callTool('create_item', { name: 'a' }, { actAs: { email: 'a@demobyg.example' } }),
-      gw.callTool('create_item', { name: 'b' }, { actAs: { email: 'b@demobyg.example' } }),
+      gw.callTool('create_item', { name: 'a' }, { actAs: { email: 'a@demobyg.sage' } }),
+      gw.callTool('create_item', { name: 'b' }, { actAs: { email: 'b@demobyg.sage' } }),
       gw.callTool('create_item', { name: 'c' }),
     ]);
-    expect([...seen].sort()).toEqual(['a@demobyg.example', 'b@demobyg.example', undefined].sort());
+    expect([...seen].sort()).toEqual(['a@demobyg.sage', 'b@demobyg.sage', undefined].sort());
   });
 
   it('never writes the email to the audit', async () => {
@@ -118,7 +118,7 @@ describe('the refusal of a malformed person', () => {
     // shares nothing: the refusal is our own text, and it reads the same for both.
     const results = [];
     for (const apiKey of ['Zq7pactAsRK9mWb4TnR8yLc3Hd', 'Zq7pX2vK9mWb4TnR8yLc3HdJ6f']) {
-      const gw = createExampleGateway({ apiKey, baseUrl: BASE, fetchImpl: async () => json({}), maxAttempts: 1, policy: { enableWrites: true } });
+      const gw = createSageGateway({ apiKey, baseUrl: BASE, fetchImpl: async () => json({}), maxAttempts: 1, policy: { enableWrites: true } });
       const result = await gw.callTool('create_item', { name: 'n' }, { actAs: null as never });
       expect(result.isError).toBe(true);
       expect(result.actAsRefused).toBe('invalid');
@@ -129,6 +129,6 @@ describe('the refusal of a malformed person', () => {
   });
 
   it('keeps dotted addresses that are valid', () => {
-    expect(normaliseActAs({ email: 'mette.k.hansen@demobyg.example' })).toEqual({ email: 'mette.k.hansen@demobyg.example' });
+    expect(normaliseActAs({ email: 'mette.k.hansen@demobyg.sage' })).toEqual({ email: 'mette.k.hansen@demobyg.sage' });
   });
 });

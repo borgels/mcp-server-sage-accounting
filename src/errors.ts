@@ -60,7 +60,7 @@ const BASE_PATTERNS: readonly RegExp[] = [
   headerPattern('x-api-key'),
   // Any scheme word (Bearer, Basic, Token, ...) followed by the credentials.
   /["']?authorization["']?\s*[:=]\s*["']?(?:[a-z][\w-]*\s+)?[^"',\s}]+/gi,
-  /(apiKey|EXAMPLE_API_KEY|api_key|access_token)["']?\s*[:=]\s*["']?[^"',\s}]+/gi,
+  /(apiKey|SAGE_API_KEY|api_key|access_token)["']?\s*[:=]\s*["']?[^"',\s}]+/gi,
 ];
 
 /** What redaction and the sink check need of a redactor: a SecretRedactor, or its `forRecords` view. */
@@ -213,7 +213,7 @@ function applyPatterns(value: string, patterns: readonly RegExp[]): string {
 
 /** Our own guidance per HTTP status. Replace or extend with the vendor's documented statuses. */
 const STATUS_HINTS: Record<number, string> = {
-  401: 'The API key was rejected (invalid or expired). The server operator must renew EXAMPLE_API_KEY.',
+  401: 'The API key was rejected (invalid or expired). The server operator must renew SAGE_API_KEY.',
   403: 'The API key has no access to this resource. Retrying will not help.',
   404: 'The object was not found, or the API key has no access to it. Check the ids.',
   429: 'The upstream API is throttling requests. Wait and retry later.',
@@ -224,7 +224,7 @@ const STATUS_HINTS: Record<number, string> = {
  * Retry-After and the vendor's request id (only in the form such ids have,
  * see requestIdFrom), nothing from the response body: the message is our own.
  */
-export class ExampleHttpError extends Error {
+export class SageHttpError extends Error {
   readonly status: number;
   readonly url: string;
   /** Seconds to wait, parsed from Retry-After; undefined when absent or malformed. */
@@ -234,7 +234,7 @@ export class ExampleHttpError extends Error {
 
   constructor(input: { status: number; url: string; retryAfter?: string; requestId?: string }) {
     super(httpErrorMessage(input.status, input.retryAfter));
-    this.name = 'ExampleHttpError';
+    this.name = 'SageHttpError';
     this.status = input.status;
     this.url = describeUrl(input.url);
     const retryMs = parseRetryAfterMs(input.retryAfter);
@@ -317,7 +317,7 @@ export class UpstreamRedirectError extends Error {
  * refused, gives its status and request id.
  */
 export function failureMetadata(error: unknown): FailureMetadata | undefined {
-  if (!(error instanceof ExampleHttpError) && !(error instanceof UpstreamRedirectError)) return undefined;
+  if (!(error instanceof SageHttpError) && !(error instanceof UpstreamRedirectError)) return undefined;
   const status = error.status;
   if (!Number.isInteger(status) || status < 100 || status > 599) return undefined;
   const requestId = vendorRequestId(error.requestId);
@@ -328,7 +328,7 @@ export function failureMetadata(error: unknown): FailureMetadata | undefined {
 export function httpErrorMessage(status: number, retryAfter?: string): string {
   const retryMs = parseRetryAfterMs(retryAfter);
   return [
-    `Example API request failed with HTTP ${status}`,
+    `Sage API request failed with HTTP ${status}`,
     Object.hasOwn(STATUS_HINTS, status) ? STATUS_HINTS[status] : undefined,
     retryMs === undefined ? undefined : `retry-after=${Math.ceil(retryMs / 1000)}s`,
   ]
@@ -407,13 +407,13 @@ export function redactDeep(value: unknown, redactor?: Redactor, depth = 0): unkn
  * fixed text. Never the error's own message.
  */
 export function nestedFailureText(error: unknown): string {
-  if (error instanceof ExampleHttpError) {
-    return `Example API request failed with HTTP ${error.status}`;
+  if (error instanceof SageHttpError) {
+    return `Sage API request failed with HTTP ${error.status}`;
   }
   if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
-    return 'Example API request timed out.';
+    return 'Sage API request timed out.';
   }
-  return 'Example API request failed.';
+  return 'Sage API request failed.';
 }
 
 /** Keys whose value is a failure context: anything inside that carries an error or a message is a failure. */
@@ -428,8 +428,8 @@ function failureEntry(value: unknown): { status?: number; message: string } {
   const status =
     typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>).status : undefined;
   return typeof status === 'number' && Number.isInteger(status) && status >= 100 && status <= 599
-    ? { status, message: `Example API request failed with HTTP ${status}` }
-    : { message: 'Example API request failed.' };
+    ? { status, message: `Sage API request failed with HTTP ${status}` }
+    : { message: 'Sage API request failed.' };
 }
 
 /** A failure list: every element (an object with any fields, a text, a list) becomes a failureEntry. */
@@ -474,8 +474,8 @@ export function nestedFailuresAsStatus(value: unknown, depth = 0, context = fals
   const present = (field: string) => Object.hasOwn(record, field) && record[field] !== null && record[field] !== undefined;
   if (failedStatus || present('error') || (context && FAILURE_FIELDS.some(present))) {
     return failedStatus
-      ? { status, error: `Example API request failed with HTTP ${status}` }
-      : { error: 'Example API request failed.' };
+      ? { status, error: `Sage API request failed with HTTP ${status}` }
+      : { error: 'Sage API request failed.' };
   }
   return Object.fromEntries(
     Object.entries(record).map(([key, entry]) => [
